@@ -3,6 +3,7 @@ from __future__ import annotations
 import mmap
 import struct
 from pathlib import Path
+from typing import Callable
 
 from unicorn import Uc
 
@@ -167,7 +168,13 @@ def install_fdm5_hooks(
             hooks.patch_return("MountRemovableDevice", mr.addr, retval=0, thumb=(mr.kind == "T"))
 
 
-def install_sd_card_hooks(hooks: HookManager, syms: SymbolTable, sd_disk: VirtualBlockDisk) -> None:
+def install_sd_card_hooks(
+    hooks: HookManager,
+    syms: SymbolTable,
+    sd_disk: VirtualBlockDisk,
+    *,
+    read_guest_file: Callable[[str], bytes | None] | None = None,
+) -> None:
     """Mount virtual TF/SD card (`E:\\`) at RTFiles-32 FS_SdDrv + MSDC driver level."""
 
     def _sd_mount(uc: Uc, _a: int) -> int:
@@ -219,3 +226,35 @@ def install_sd_card_hooks(hooks: HookManager, syms: SymbolTable, sd_disk: Virtua
         sym = syms.get_symbol(sym_name)
         if sym is not None and not hooks.is_handled(sym.addr):
             hooks.patch_return(sym_name, sym.addr, retval=retval, thumb=(sym.kind == "T"))
+
+    # Redirect pre-existing NVRAM 'C:' drive setting to 'E:' when English Hall data lives on SD card.
+    if read_guest_file is not None:
+        has_sd_eng = (
+            read_guest_file(r"E:\系统文件\Englishto\dzd.cfg") is not None
+            or read_guest_file(r"E:\系统文件\Englishto\langln_wk_list.txt") is not None
+        )
+        has_nand_eng = (
+            read_guest_file(r"C:\系统文件\Englishto\dzd.cfg") is not None
+            or read_guest_file(r"C:\系统文件\Englishto\langln_wk_list.txt") is not None
+        )
+        if has_sd_eng and not has_nand_eng:
+            sym_get_drv = syms.get_symbol("mmi_langln_util_get_drive")
+            ctx_sym = syms.get_symbol("g_langln_context_p")
+            if sym_get_drv is not None and not hooks.is_handled(sym_get_drv.addr):
+
+                def _get_eng_drive(uc: Uc, _a: int) -> int:
+                    if ctx_sym is not None:
+                        try:
+                            ctx = struct.unpack("<I", bytes(uc.mem_read(ctx_sym.addr, 4)))[0]
+                            if ctx != 0:
+                                uc.mem_write(ctx + 0x93BE, b"E")
+                        except Exception:
+                            pass
+                    return ord("E")
+
+                hooks.register(
+                    "mmi_langln_util_get_drive",
+                    sym_get_drv.addr,
+                    _get_eng_drive,
+                    thumb=(sym_get_drv.kind == "T"),
+                )

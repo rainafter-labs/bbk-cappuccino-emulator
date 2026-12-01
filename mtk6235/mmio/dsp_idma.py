@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .cirq import CirqDevice
+
 
 class DspIdmaDevice:
     """RAM-backed DSP IDMA / DPRAM window (0x820a0000 - 0x820fffff)."""
@@ -28,10 +33,14 @@ class ShareDspDevice:
 
     PAGE_SIZE = 0x10000
 
-    def __init__(self) -> None:
+    def __init__(self, cirq: CirqDevice | None = None) -> None:
         self.name = "DSP_SHARE"
+        self._cirq = cirq
         self._pages: dict[int, bytearray] = {}
         self._zero_polls = 0
+        self._wt_active = False
+        self._wt_stop_ticks = 0
+        self._wt_tick_div = 0
         self._write_u16(0x0000, 0x5555)
 
     def _page(self, page_idx: int) -> bytearray:
@@ -95,3 +104,36 @@ class ShareDspDevice:
             self._write_u16(0x0100041E, 0x0020)
         elif asp_ctrl in (0x0005, 0x0007, 0x000A, 0x000E, 0x0014):  # DAF/AAC/WMA STOP or END -> IDLE
             self._write_u16(0x0100041E, 0x0000)
+
+        # DSPSYN wavetable controller (DSP_WT_CTRL @ 0xA100041C); WTVolumeTable requires 0x0006
+        wt_ctrl = self._read_u16(0x0100041C)
+        if wt_ctrl == 0x0001:  # WT_START -> WT_RUNNING_EXT
+            self._write_u16(0x0100041C, 0x0006)
+            self._wt_active = True
+            self._wt_stop_ticks = 0
+        elif wt_ctrl == 0x0003:  # WT_STOP -> WT_IDLE
+            self._write_u16(0x0100041C, 0x0000)
+            self._wt_stop_ticks = 3
+
+        if self._wt_active or self._wt_stop_ticks > 0:
+            self._wt_tick_div += 1
+            if self._wt_tick_div >= 4:
+                self._wt_tick_div = 0
+                if self._cirq is not None and self._read_u16(0x01000008) == 0:
+                    self._write_u16(0x01000008, 0x0013)  # D2C_WT_INT
+                    self._cirq.raise_code(40)  # L1D_DSP22CPU -> L1SP_D2C_LISR -> DSPSYN_Tick
+                if self._wt_stop_ticks > 0:
+                    self._wt_stop_ticks -= 1
+                    if self._wt_stop_ticks == 0 and self._read_u16(0x0100041C) == 0:
+                        self._wt_active = False
+
+        # Background sound controller (DP_BGSND_CTRL @ 0xA100027C)
+        bgsnd_ctrl = self._read_u16(0x0100027C)
+        if bgsnd_ctrl == 0x0001:
+            self._write_u16(0x0100027C, 0x0002)
+        elif bgsnd_ctrl == 0x0003:
+            self._write_u16(0x0100027C, 0x0000)
+
+        # PCM controller (DP_PCM_CTRL @ 0xA1000256)
+        if self._read_u16(0x01000256) == 0x0800:
+            self._write_u16(0x01000256, 0x0000)

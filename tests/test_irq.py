@@ -311,3 +311,60 @@ def test_virtual_sim_card_gsm_apdus() -> None:
     # Unknown EF -> 0x9404
     sw, rx = sim.handle_apdu(bytes.fromhex("A0A40000029999"), rx_expected=0)
     assert sw == 0x9404 and rx == b""
+
+
+def test_dsp_share_dspsyn_wt_bgsnd_and_pcm_handshakes() -> None:
+    cirq = CirqDevice()
+    line = cirq.line_for_code(40)
+    assert line is not None
+    cirq.write(0x0040, 4, 1 << line)  # unmask IRQ code 40 (L1D_DSP22CPU)
+
+    dsp = ShareDspDevice(cirq=cirq)
+
+    # DSPSYN WT_START (0x0001) must transition to WT_RUNNING_EXT (0x0006), not 0x0002
+    dsp.write(0x0100041C, 2, 0x0001)
+    dsp.on_frame_tick()
+    assert dsp.read(0x0100041C, 2) == 0x0006
+    assert cirq.raised_counts.get(40, 0) == 0
+
+    # Every 4 TDMA ticks while active raises D2C_WT_INT (0x0013) at 0x01000008 and IRQ 40
+    dsp.on_frame_tick()
+    dsp.on_frame_tick()
+    dsp.on_frame_tick()
+    assert dsp.read(0x01000008, 2) == 0x0013
+    assert cirq.raised_counts.get(40) == 1
+    assert cirq.read(0x0078, 4) == line
+    cirq.write(0x007C, 4, line)
+    dsp.write(0x01000008, 2, 0x0000)
+
+    # WT_STOP (0x0003) -> IDLE (0x0000) and drains 3 D2C ticks before stopping IRQ 40
+    dsp.write(0x0100041C, 2, 0x0003)
+    dsp.on_frame_tick()
+    assert dsp.read(0x0100041C, 2) == 0x0000
+
+    for expected_cnt in (2, 3, 4):
+        for _ in range(4):
+            dsp.on_frame_tick()
+        assert dsp.read(0x01000008, 2) == 0x0013
+        assert cirq.raised_counts.get(40) == expected_cnt
+        assert cirq.read(0x0078, 4) == line
+        cirq.write(0x007C, 4, line)
+        dsp.write(0x01000008, 2, 0x0000)
+
+    # Further ticks stay quiet once drained
+    for _ in range(8):
+        dsp.on_frame_tick()
+    assert cirq.raised_counts.get(40) == 4
+    assert dsp.read(0x01000008, 2) == 0x0000
+
+    # BGSND START/STOP and PCM turn-off handshakes
+    dsp.write(0x0100027C, 2, 0x0001)
+    dsp.on_frame_tick()
+    assert dsp.read(0x0100027C, 2) == 0x0002
+    dsp.write(0x0100027C, 2, 0x0003)
+    dsp.on_frame_tick()
+    assert dsp.read(0x0100027C, 2) == 0x0000
+
+    dsp.write(0x01000256, 2, 0x0800)
+    dsp.on_frame_tick()
+    assert dsp.read(0x01000256, 2) == 0x0000

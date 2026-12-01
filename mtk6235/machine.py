@@ -149,7 +149,7 @@ class MT6235Machine:
         self.cp15 = install_boot_mmu_hooks(self.hooks, self.syms)
         install_fdm5_hooks(self.hooks, self.syms, self.disk, enable_sd=(self.sd_disk is not None))
         if self.sd_disk is not None:
-            install_sd_card_hooks(self.hooks, self.syms, self.sd_disk)
+            install_sd_card_hooks(self.hooks, self.syms, self.sd_disk, read_guest_file=self.read_guest_file)
         self.virtual_sim: VirtualSimCard | None = (
             install_virtual_sim_hooks(self.hooks, self.syms) if enable_virtual_sim else None
         )
@@ -201,7 +201,7 @@ class MT6235Machine:
         self.rtc = RtcDevice()
         self.gpt = GptDevice(cirq=self.cirq)
         self.tdma = TdmaBaseDevice()
-        self.dsp_share = ShareDspDevice()
+        self.dsp_share = ShareDspDevice(cirq=self.cirq)
         self.dsp_idma = DspIdmaDevice(dsp_share=self.dsp_share)
         self.keypad = KeypadDevice(cirq=self.cirq)
         self.sim = SimDevice(cirq=self.cirq)

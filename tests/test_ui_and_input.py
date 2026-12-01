@@ -1,15 +1,28 @@
 from __future__ import annotations
 
 import ctypes
+import io
+import shutil
 import struct
+import wave
 from pathlib import Path
 
 from PIL import Image
 from unicorn import UC_HOOK_CODE
 from unicorn.arm_const import UC_ARM_REG_R0
 
-from mtk6235.hle.audio import synthesize_dual_tone, synthesize_tone_sequence
-from mtk6235.machine import MT6235Machine
+from mtk6235.hle.audio import (
+    SAMPLE_RATE,
+    AudioController,
+    _pcm_to_wav,
+    _play_style_loops,
+    _repeats_to_loops,
+    decode_media_to_wav,
+    synthesize_dual_tone,
+    synthesize_imelody_to_wav,
+    synthesize_tone_sequence,
+)
+from mtk6235.machine import SECONDARY_ROM_OFFSET, MT6235Machine
 from mtk6235.mmio.cirq import CirqDevice
 from mtk6235.mmio.keypad import KEY_INDEX, KeypadDevice
 from mtk6235.mmio.lcd import LCD_HEIGHT, LCD_WIDTH, LcdDevice
@@ -463,3 +476,204 @@ def test_boot_with_virtual_sim_and_sd_card(tmp_path: Path) -> None:
     finally:
         if m.sd_disk is not None:
             m.sd_disk.close()
+
+
+def test_audio_decoders_midi_imelody_and_loop_styles() -> None:
+    imy = b"BEGIN:IMELODY\r\nVERSION:1.2\r\nBEAT:120\r\nMELODY:*4c3d3e3f3g2\r\nEND:IMELODY\r\n"
+    imy_wav = synthesize_imelody_to_wav(imy)
+    assert imy_wav is not None
+    assert imy_wav[:4] == b"RIFF" and imy_wav[8:12] == b"WAVE"
+    pcm = imy_wav[44:]
+    samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+    assert max(abs(s) for s in samples) > 1000
+    assert decode_media_to_wav(imy) is not None
+
+    sec_rom = (FW_DIR / "SECONDARY_ROM").read_bytes()
+    midi_off = 0xAAD65A - SECONDARY_ROM_OFFSET
+    midi_bytes = sec_rom[midi_off : midi_off + 0x123B]
+    assert midi_bytes.startswith(b"MThd")
+    if shutil.which("fluidsynth") is not None:
+        wav1 = decode_media_to_wav(midi_bytes)
+        assert wav1 is not None and len(wav1) > 10_000
+        assert wav1[:4] == b"RIFF" and wav1[8:12] == b"WAVE"
+        wav2 = decode_media_to_wav(midi_bytes)
+        assert wav2 is wav1
+
+    assert _play_style_loops(0) == -1
+    assert _play_style_loops(1) == -1
+    assert _play_style_loops(2) == 0
+    assert _repeats_to_loops(0) == -1
+    assert _repeats_to_loops(1) == 0
+    assert _repeats_to_loops(3) == 2
+
+
+def test_game_bgm_sfx_no_crash_and_audio_events(tmp_path: Path) -> None:
+    m = MT6235Machine(
+        FW_DIR,
+        disk_path=tmp_path / "game_audio_nand.img",
+        enable_sd=False,
+        enable_virtual_sim=True,
+    )
+    skipper = BootAnimSkipper(m)
+    while "EntryIdleScreen" not in m.milestones_hit and m.total_steps < 120_000_000:
+        ok, _ = m.step_slice(250_000)
+        assert ok, m.diag.fatal_error
+        skipper.step()
+
+    def wait_ticks(ticks: int) -> None:
+        t_end = m.tdma_ticks + ticks
+        while m.tdma_ticks < t_end:
+            ok, _ = m.step_slice(250_000)
+            assert ok, m.diag.fatal_error
+            skipper.step()
+
+    def tap(key: str, post_ticks: int = 120) -> None:
+        assert m.keypad.press(key)
+        wait_ticks(25)
+        assert m.keypad.release(key)
+        wait_ticks(post_ticks)
+
+    wait_ticks(60)
+    # Main menu -> 娱乐 -> 游戏 tab -> 游戏设置 -> enable 背景音效 & 音效
+    tap("LSK", 140)
+    tap("DOWN", 60)
+    tap("DOWN", 60)
+    tap("LEFT", 60)
+    tap("OK", 140)
+    tap("RIGHT", 100)
+    tap("UP", 60)
+    tap("OK", 140)
+    tap("RIGHT", 60)
+    tap("DOWN", 60)
+    tap("RIGHT", 60)
+    tap("OK", 420)  # Save popup auto-dismisses back to 游戏 list
+
+    # Play 叠方块, exit via RSK x2, then enter 超级圈圈
+    tap("DOWN", 60)
+    tap("OK", 140)
+    tap("OK", 200)
+    tap("UP", 80)
+    tap("RSK", 140)
+    tap("RSK", 140)
+    tap("DOWN", 60)
+    tap("OK", 140)
+    tap("OK", 200)
+
+    assert m.diag.fatal_error is None
+    assert m.cirq.raised_counts.get(40, 0) > 0
+    assert any(ev.startswith("MMA_Open(") for ev in m.audio.events)
+    assert any(ev.startswith("MMA_Play(") for ev in m.audio.events)
+    assert any(ev.startswith("MMA_Stop(") for ev in m.audio.events)
+
+
+def test_english_hall_stale_c_drive_redirect_to_sd(tmp_path: Path) -> None:
+    sd_src = tmp_path / "sd_eng_src"
+    (sd_src / "系统文件" / "Englishto").mkdir(parents=True)
+    (sd_src / "系统文件" / "Englishto" / "dzd.cfg").write_bytes(b"[CFG]\r\n")
+    (sd_src / "系统文件" / "Englishto" / "langln_wk_list.txt").write_bytes(b"")
+
+    sd_img = tmp_path / "sd_eng.img"
+    build_sd_fat_image(
+        sd_img,
+        pack_dir=None,
+        extra_tree=sd_src,
+        total_sectors=40_000,
+        sectors_per_cluster=4,
+    )
+
+    m = MT6235Machine(
+        FW_DIR,
+        disk_path=tmp_path / "eng_nand.img",
+        sd_path=sd_img,
+        enable_sd=True,
+        enable_virtual_sim=True,
+    )
+    try:
+        get_drv_addr = m.syms.get("mmi_langln_util_get_drive")
+        ctx_ptr_addr = m.syms.get("g_langln_context_p")
+        assert get_drv_addr is not None and ctx_ptr_addr is not None
+        assert m.hooks.is_handled(get_drv_addr)
+
+        skipper = BootAnimSkipper(m)
+        while "EntryIdleScreen" not in m.milestones_hit and m.total_steps < 120_000_000:
+            ok, _ = m.step_slice(250_000)
+            assert ok, m.diag.fatal_error
+            skipper.step()
+
+        def wait_ticks(ticks: int) -> None:
+            t_end = m.tdma_ticks + ticks
+            while m.tdma_ticks < t_end:
+                ok, _ = m.step_slice(250_000)
+                assert ok, m.diag.fatal_error
+                skipper.step()
+
+        def tap(key: str, post_ticks: int = 120) -> None:
+            assert m.keypad.press(key)
+            wait_ticks(25)
+            assert m.keypad.release(key)
+            wait_ticks(post_ticks)
+
+        # Simulate stale NVRAM drive 'C' cached in g_langln_context_p if already allocated
+        ctx = struct.unpack("<I", bytes(m.uc.mem_read(ctx_ptr_addr, 4)))[0]
+        if ctx != 0:
+            m.uc.mem_write(ctx + 0x93BE, b"C")
+
+        wait_ticks(40)
+        # Main menu -> Briefcase -> 学习 tab -> 英语学堂
+        tap("LSK", 140)
+        tap("LEFT", 60)
+        tap("OK", 140)
+        tap("RIGHT", 80)
+        tap("RIGHT", 80)
+        tap("DOWN", 60)
+        tap("DOWN", 60)
+        tap("OK", 220)
+
+        assert m.diag.fatal_error is None
+        assert m.hooks.hit_counts.get("mmi_langln_util_get_drive", 0) >= 1
+        ctx_after = struct.unpack("<I", bytes(m.uc.mem_read(ctx_ptr_addr, 4)))[0]
+        assert ctx_after != 0
+        assert bytes(m.uc.mem_read(ctx_after + 0x93BE, 1)) == b"E"
+    finally:
+        if m.sd_disk is not None:
+            m.sd_disk.close()
+
+
+def test_play_media_file_portion_uses_millisecond_range() -> None:
+    wav_1500ms = _pcm_to_wav(synthesize_dual_tone(440, 0, 1500))
+    sliced = decode_media_to_wav(wav_1500ms, start_ms=400, end_ms=900)
+    assert sliced is not None
+    assert sliced[:4] == b"RIFF" and sliced[8:12] == b"WAVE"
+    with wave.open(io.BytesIO(sliced), "rb") as wf:
+        assert wf.getframerate() == SAMPLE_RATE
+        pcm = wf.readframes(len(sliced))
+        frame_bytes = wf.getnchannels() * wf.getsampwidth()
+        dur_s = (len(pcm) // frame_bytes) / wf.getframerate()
+    assert 0.35 <= dur_s <= 0.65
+
+    calls: list[tuple[int, bytes, int, int, int]] = []
+    ctrl = AudioController(read_guest_file=lambda _p: wav_1500ms, enable_audio=True)
+
+    def fake_play(
+        channel_idx: int,
+        raw_bytes: bytes,
+        *,
+        volume: float = 0.8,
+        start_ms: int = 0,
+        end_ms: int = 0,
+        loops: int = 0,
+        loop: bool | None = None,
+    ) -> None:
+        del volume, loop
+        calls.append((channel_idx, raw_bytes, start_ms, end_ms, loops))
+
+    ctrl.backend.play_media_bytes_async = fake_play  # type: ignore[method-assign]
+
+    ctrl.play_media_file(r"E:\test.wav", start_offset=400, end_offset=900)
+    ctrl.play_media_file(r"E:\test.wav", start_offset=600, end_offset=0)
+
+    assert len(calls) == 2
+    assert len(calls[0][1]) == len(wav_1500ms)
+    assert calls[0][2:4] == (400, 900)
+    assert len(calls[1][1]) == len(wav_1500ms)
+    assert calls[1][2:4] == (600, 0)
