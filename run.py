@@ -64,35 +64,55 @@ def main() -> int:
         action="store_true",
         help="Disable 1.0x real-time RTOS clock pacing in GUI mode",
     )
+    parser.add_argument("--sd-img", default=None, help="Path to virtual TF/SD card FAT16 image")
+    parser.add_argument("--sd-pack", default=None, help="Path to bbk_i518_pack directory for building SD image")
+    parser.add_argument("--no-sd", action="store_true", help="Disable virtual TF/SD card (E:\\)")
+    parser.add_argument("--no-sim", action="store_true", help="Boot without Virtual SIM card")
+    parser.add_argument("--no-audio", action="store_true", help="Disable host audio playback")
     args = parser.parse_args()
 
     fw_dir = Path(args.firmware)
     if not fw_dir.exists():
         raise FileNotFoundError(f"Firmware directory not found: {fw_dir}")
 
-    machine = MT6235Machine(fw_dir, trace_mmio=args.trace_mmio, dump_fb=args.dump_fb)
+    machine = MT6235Machine(
+        fw_dir,
+        sd_path=args.sd_img,
+        sd_pack_dir=args.sd_pack,
+        enable_sd=not args.no_sd,
+        enable_virtual_sim=not args.no_sim,
+        enable_audio=(not args.headless) and (not args.no_audio),
+        trace_mmio=args.trace_mmio,
+        dump_fb=args.dump_fb,
+    )
     print(f"Loaded {len(machine.syms)} symbols from {fw_dir}")
     skipper = BootAnimSkipper(machine) if args.skip_boot_anim else None
 
     if args.headless:
-        if skipper is None:
-            machine.run(max_steps=args.max_steps)
-        else:
-            steps_done = 0
-            while steps_done < args.max_steps:
-                chunk = min(250_000, args.max_steps - steps_done)
-                ok, used = machine.step_slice(chunk)
-                steps_done += used
-                skipper.step()
-                if not ok:
-                    break
-        print(
-            f"Run summary: steps={machine.total_steps}, irqs={machine.irq_injected_count}, "
-            f"lcd_frames={machine.lcd.frame_count}, saved_pngs={machine.lcd.saved_count}"
-        )
-        print("Halted state:")
-        print(machine.status_summary())
-        return 0 if machine.diag.fatal_error is None else 1
+        try:
+            if skipper is None:
+                machine.run(max_steps=args.max_steps)
+            else:
+                steps_done = 0
+                while steps_done < args.max_steps:
+                    chunk = min(250_000, args.max_steps - steps_done)
+                    ok, used = machine.step_slice(chunk)
+                    steps_done += used
+                    skipper.step()
+                    if not ok:
+                        break
+            print(
+                f"Run summary: steps={machine.total_steps}, irqs={machine.irq_injected_count}, "
+                f"lcd_frames={machine.lcd.frame_count}, saved_pngs={machine.lcd.saved_count}"
+            )
+            print("Halted state:")
+            print(machine.status_summary())
+            return 0 if machine.diag.fatal_error is None else 1
+        finally:
+            machine.audio.shutdown()
+            machine.disk.flush()
+            if machine.sd_disk is not None:
+                machine.sd_disk.close()
 
     from mtk6235.ui.sdl_window import run_sdl_loop
 

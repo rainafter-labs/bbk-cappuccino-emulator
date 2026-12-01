@@ -31,6 +31,7 @@ class HookEntry:
     return_to_lr: bool = True
     thumb: bool = False
     oneshot: bool = False
+    passthrough: bool = False
     orig_bytes: bytes = b""
 
 
@@ -42,6 +43,8 @@ class HookManager:
         self._hooks: dict[int, HookEntry] = {}
         self._patched: set[int] = set()
         self.pending_resume_pc: int | None = None
+        self.pending_step_over: HookEntry | None = None
+        self._pending_step_over_pc: int = 0
         self.hit_counts: dict[str, int] = {}
         self.unhandled_intr: tuple[int, int] | None = None
         self._intr_handle = self.uc.hook_add(UC_HOOK_INTR, self._on_intr)
@@ -76,7 +79,10 @@ class HookManager:
         return_to_lr: bool = True,
         thumb: bool | None = None,
         oneshot: bool = False,
+        passthrough: bool = False,
     ) -> None:
+        if passthrough and oneshot:
+            raise ValueError("passthrough and oneshot cannot both be True")
         clean_addr = addr & ~1
         if self.is_handled(clean_addr):
             raise ValueError(f"Duplicate hook at 0x{clean_addr:08x} ({name})")
@@ -91,9 +97,10 @@ class HookManager:
             name=name,
             addr=clean_addr,
             callback=callback,
-            return_to_lr=return_to_lr,
+            return_to_lr=False if passthrough else return_to_lr,
             thumb=is_thumb,
             oneshot=oneshot,
+            passthrough=passthrough,
             orig_bytes=orig_bytes,
         )
 
@@ -161,6 +168,13 @@ class HookManager:
             uc.emu_stop()
             return
 
+        if entry.passthrough:
+            entry.callback(uc, pc)
+            self.pending_step_over = entry
+            self._pending_step_over_pc = pc
+            uc.emu_stop()
+            return
+
         ret = entry.callback(uc, pc)
         if entry.return_to_lr:
             if ret is not None:
@@ -168,6 +182,26 @@ class HookManager:
             # Restarting at raw LR (bit 0 preserved) cleanly updates CPSR.T and returns.
             self.pending_resume_pc = uc.reg_read(UC_ARM_REG_LR)
             uc.emu_stop()
+
+    def complete_step_over(self) -> int:
+        """Restore the original instruction for one single step, then re-arm BKPT."""
+        entry = self.pending_step_over
+        assert entry is not None
+        exec_pc = self._pending_step_over_pc or entry.addr
+        self.pending_step_over = None
+        self._pending_step_over_pc = 0
+
+        self.uc.mem_write(entry.addr, entry.orig_bytes)
+        self.invalidate_cache(entry.addr, len(entry.orig_bytes))
+        bp = THUMB_BKPT if entry.thumb else ARM_BKPT
+        try:
+            self.uc.emu_start(exec_pc | (1 if entry.thumb else 0), 0xFFFFFFFE, count=1)
+            raw_pc = self.uc.reg_read(UC_ARM_REG_PC) & ~1
+            thumb = bool(self.uc.reg_read(UC_ARM_REG_CPSR) & 0x20)
+            return raw_pc | (1 if thumb else 0)
+        finally:
+            self.uc.mem_write(entry.addr, bp)
+            self.invalidate_cache(entry.addr, len(bp))
 
     @staticmethod
     def read_args4(uc: Uc) -> tuple[int, int, int, int]:

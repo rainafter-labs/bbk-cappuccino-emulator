@@ -8,10 +8,13 @@ from PIL import Image
 from unicorn import UC_HOOK_CODE
 from unicorn.arm_const import UC_ARM_REG_R0
 
+from mtk6235.hle.audio import synthesize_dual_tone, synthesize_tone_sequence
 from mtk6235.machine import MT6235Machine
 from mtk6235.mmio.cirq import CirqDevice
 from mtk6235.mmio.keypad import KEY_INDEX, KeypadDevice
 from mtk6235.mmio.lcd import LCD_HEIGHT, LCD_WIDTH, LcdDevice
+from mtk6235.storage.mkdisk import build_sd_fat_image
+from run import BootAnimSkipper
 
 FW_DIR = Path(__file__).resolve().parent.parent / "firmware"
 
@@ -352,3 +355,111 @@ def test_lcd_odd_width_and_alpha_formats() -> None:
     assert px(12, 2) == (0x44, 0x55, 0x66)  # Layer 2 opaque BGR24 drawn
     pr, pg, pb = px(83, 6)               # Layer 0 odd-width bottom-right corner unskewed
     assert (pr >> 3, pg >> 2, pb >> 3) == (18, 48, 22)
+
+
+def test_audio_tone_synth_and_no_sim_calllog_no_crash(tmp_path: Path) -> None:
+    pcm = synthesize_dual_tone(1200, 0, 80)
+    assert len(pcm) > 1000
+    samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+    assert max(abs(s) for s in samples) > 1000
+
+    seq_pcm = synthesize_tone_sequence([(800, 1000, 40, 20), (1200, 0, 40, 0)])
+    assert len(seq_pcm) > len(pcm)
+
+    # Without SIM card, opening 通讯记录 shows "需要SIM卡才能操作" popup + plays alert tone
+    # and MUST NOT crash with l1audio\tone2.c:1035 expr='I < 100'.
+    m = MT6235Machine(
+        FW_DIR,
+        disk_path=tmp_path / "nosim_nand.img",
+        enable_sd=False,
+        enable_virtual_sim=False,
+    )
+    skipper = BootAnimSkipper(m)
+    while "EntryScrnSimErrorScreen" not in m.milestones_hit and m.total_steps < 100_000_000:
+        ok, _ = m.step_slice(250_000)
+        assert ok, m.diag.fatal_error
+        skipper.step()
+
+    def tap(key: str, wait_ticks: int = 160) -> None:
+        assert m.keypad.press(key)
+        t_rel = m.tdma_ticks + 30
+        t_end = m.tdma_ticks + wait_ticks
+        released = False
+        while m.tdma_ticks < t_end:
+            ok, _ = m.step_slice(250_000)
+            assert ok, m.diag.fatal_error
+            skipper.step()
+            if not released and m.tdma_ticks >= t_rel:
+                assert m.keypad.release(key)
+                released = True
+
+    tap("LSK", 160)   # Main menu
+    tap("UP", 80)
+    tap("OK", 200)    # 通讯记录 (triggers SIM error popup + tone)
+    tap("RSK", 120)
+    tap("DOWN", 80)
+    tap("LEFT", 80)
+    assert m.diag.fatal_error is None
+    assert m.hooks.hit_counts.get("KT_StopAndWait", 0) >= 1 or m.hooks.hit_counts.get("KT_Stop", 0) >= 1
+
+
+def test_boot_with_virtual_sim_and_sd_card(tmp_path: Path) -> None:
+    sd_src = tmp_path / "sd_src"
+    (sd_src / "系统文件" / "Englishto").mkdir(parents=True)
+    pn_payload = b"PNQ_TEST_DATA_" * 32
+    (sd_src / "系统文件" / "PhoneNumberQuery.dat").write_bytes(pn_payload)
+    (sd_src / "系统文件" / "Englishto" / "hello.dzd").write_bytes(b"DZD_DATA")
+
+    sd_img = tmp_path / "sd_test.img"
+    build_sd_fat_image(
+        sd_img,
+        pack_dir=None,
+        extra_tree=sd_src,
+        total_sectors=40_000,
+        sectors_per_cluster=4,
+    )
+
+    m = MT6235Machine(
+        FW_DIR,
+        disk_path=tmp_path / "sim_sd_nand.img",
+        sd_path=sd_img,
+        enable_sd=True,
+        enable_virtual_sim=True,
+    )
+    try:
+        skipper = BootAnimSkipper(m)
+        while "EntryIdleScreen" not in m.milestones_hit and m.total_steps < 120_000_000:
+            ok, _ = m.step_slice(250_000)
+            assert ok, f"Boot failed: {m.diag.fatal_error}"
+            assert "EntryScrnSimErrorScreen" not in m.milestones_hit
+            skipper.step()
+
+        assert "EntryIdleScreen" in m.milestones_hit
+        assert m.sd_disk is not None and m.sd_disk.mounted is True
+        assert m.virtual_sim is not None and m.virtual_sim.apdu_count > 10
+
+        mp4 = m.read_guest_file(r"D:\POWERONOFF.mp4")
+        assert mp4 is not None and len(mp4) > 1000 and b"ftyp" in mp4[:64]
+        assert m.read_guest_file(r"E:\系统文件\PhoneNumberQuery.dat") == pn_payload
+
+        # Navigate into Main Menu -> 通讯记录 (now opens directly instead of SIM error!)
+        def tap(key: str, wait_ticks: int = 160) -> None:
+            assert m.keypad.press(key)
+            t_rel = m.tdma_ticks + 30
+            t_end = m.tdma_ticks + wait_ticks
+            released = False
+            while m.tdma_ticks < t_end:
+                ok, _ = m.step_slice(250_000)
+                assert ok, m.diag.fatal_error
+                skipper.step()
+                if not released and m.tdma_ticks >= t_rel:
+                    assert m.keypad.release(key)
+                    released = True
+
+        tap("LSK", 160)
+        tap("UP", 80)
+        tap("OK", 200)
+        assert m.diag.fatal_error is None
+    finally:
+        if m.sd_disk is not None:
+            m.sd_disk.close()

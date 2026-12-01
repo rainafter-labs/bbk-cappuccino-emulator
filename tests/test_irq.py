@@ -16,6 +16,7 @@ from unicorn.arm_const import (
     UC_CPU_ARM_926,
 )
 
+from mtk6235.hle.virtual_sim import VirtualSimCard
 from mtk6235.mmio.cirq import CirqDevice
 from mtk6235.mmio.dsp_idma import ShareDspDevice
 from mtk6235.mmio.sim import SimDevice
@@ -254,3 +255,59 @@ def test_dsp_share_aac_start_and_stop_handshakes() -> None:
     dsp.write(0x0100041E, 2, 0x000E)
     dsp.on_frame_tick()
     assert dsp.read(0x0100041E, 2) == 0x0000
+
+    # DAF (MP3) handshakes: START -> RUNNING, STOP/END -> IDLE
+    dsp.write(0x0100041E, 2, 0x0003)
+    dsp.on_frame_tick()
+    assert dsp.read(0x0100041E, 2) == 0x0001
+
+    dsp.write(0x0100041E, 2, 0x0005)
+    dsp.on_frame_tick()
+    assert dsp.read(0x0100041E, 2) == 0x0000
+
+    dsp.write(0x0100041E, 2, 0x0007)
+    dsp.on_frame_tick()
+    assert dsp.read(0x0100041E, 2) == 0x0000
+
+    # WMA handshakes: START -> RUNNING, STOP -> IDLE
+    dsp.write(0x0100041E, 2, 0x0012)
+    dsp.on_frame_tick()
+    assert dsp.read(0x0100041E, 2) == 0x0020
+
+    dsp.write(0x0100041E, 2, 0x0014)
+    dsp.on_frame_tick()
+    assert dsp.read(0x0100041E, 2) == 0x0000
+
+
+def test_virtual_sim_card_gsm_apdus() -> None:
+    sim = VirtualSimCard()
+
+    # SELECT DF_GSM (0x7F20) without immediate length -> 0x9F16, then GET RESPONSE
+    sw, rx = sim.handle_apdu(bytes.fromhex("A0A40000027F20"), rx_expected=0)
+    assert sw == 0x9F16 and rx == b""
+    sw, rx = sim.handle_apdu(bytes.fromhex("A0C0000016"), rx_expected=22)
+    assert sw == 0x9000 and len(rx) == 22
+    assert (rx[13] & 0x80) == 0x80  # CHV1 disabled
+
+    # SELECT EF_IMSI (0x6F07) + READ BINARY
+    sw, rx = sim.handle_apdu(bytes.fromhex("A0A40000026F07"), rx_expected=15)
+    assert sw == 0x9000 and len(rx) == 15
+    sw, rx = sim.handle_apdu(bytes.fromhex("A0B0000009"), rx_expected=9)
+    assert sw == 0x9000 and rx == bytes.fromhex("084906001234567890")
+
+    # SELECT EF_SPN (0x6F46) + READ BINARY
+    sim.handle_apdu(bytes.fromhex("A0A40000026F46"), rx_expected=15)
+    sw, rx = sim.handle_apdu(bytes.fromhex("A0B0000011"), rx_expected=17)
+    assert sw == 0x9000 and b"BBK SIM" in rx
+
+    # SELECT EF_ADN (0x6F3A) + UPDATE RECORD 1 + READ RECORD 1
+    sim.handle_apdu(bytes.fromhex("A0A40000026F3A"), rx_expected=15)
+    entry = b"Alice".ljust(14, b"\xff") + bytes(14)
+    sw, _ = sim.handle_apdu(bytes.fromhex("A0DC01041C") + entry, rx_expected=0)
+    assert sw == 0x9000
+    sw, rx = sim.handle_apdu(bytes.fromhex("A0B201041C"), rx_expected=28)
+    assert sw == 0x9000 and rx == entry
+
+    # Unknown EF -> 0x9404
+    sw, rx = sim.handle_apdu(bytes.fromhex("A0A40000029999"), rx_expected=0)
+    assert sw == 0x9404 and rx == b""

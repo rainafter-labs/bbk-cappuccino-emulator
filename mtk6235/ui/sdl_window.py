@@ -68,6 +68,10 @@ def run_sdl_loop(
     win_w = LCD_WIDTH * scale
     win_h = LCD_HEIGHT * scale
 
+    try:
+        pygame.mixer.pre_init(44100, -16, 2, 512)
+    except Exception:
+        pass
     pygame.init()
     screen = pygame.display.set_mode((win_w, win_h))
     pygame.display.set_caption("BBK i518B (MT6235B) Emulator")
@@ -166,7 +170,10 @@ def run_sdl_loop(
 
             clock.tick(60)
     finally:
+        machine.audio.shutdown()
         machine.disk.flush()
+        if machine.sd_disk is not None:
+            machine.sd_disk.close()
         pygame.quit()
 
     return exit_code

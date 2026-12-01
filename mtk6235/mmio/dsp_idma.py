@@ -86,8 +86,12 @@ class ShareDspDevice:
         """Called per 4.615ms TDMA frame to advance DSP watchdog and audio SHERIF handshakes."""
         if self._read_u16(0x0232) != 0:
             self._write_u16(0x0232, 0)
-        aac_ctrl = self._read_u16(0x0100041E)
-        if aac_ctrl == 0x0006:  # ASP AAC START -> RUNNING
+        asp_ctrl = self._read_u16(0x0100041E)
+        if asp_ctrl == 0x0006:  # ASP AAC START -> RUNNING
             self._write_u16(0x0100041E, 0x0002)
-        elif aac_ctrl in (0x000A, 0x000E):  # ASP AAC END (0x000A) / STOP (0x000E) -> IDLE
+        elif asp_ctrl == 0x0003:  # ASP DAF (MP3) START -> RUNNING
+            self._write_u16(0x0100041E, 0x0001)
+        elif asp_ctrl == 0x0012:  # ASP WMA START -> RUNNING
+            self._write_u16(0x0100041E, 0x0020)
+        elif asp_ctrl in (0x0005, 0x0007, 0x000A, 0x000E, 0x0014):  # DAF/AAC/WMA STOP or END -> IDLE
             self._write_u16(0x0100041E, 0x0000)

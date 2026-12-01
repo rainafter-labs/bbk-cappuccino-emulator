@@ -1,13 +1,16 @@
 from __future__ import annotations
 
-import os
 from pathlib import Path
 import shutil
 import struct
 import subprocess
 import tempfile
+from typing import Protocol
 
 SECTOR_SIZE = 512
+DEFAULT_SD_PACK_DIR = Path(
+    "/home/IceTeacher/.t3/scratch/2026-12-01-d5ac680b-aa91-46de-bc70-f703d8eccc55-e1542f53/bbk_i518_pack"
+)
 
 
 def _sfn_checksum(sfn11: bytes) -> int:
@@ -196,25 +199,39 @@ class Fat16PartitionBuilder:
             entries.extend(self._make_dirent(b"..         ", 0x10, 0, 0))
 
         for child in sorted(host_dir.iterdir(), key=lambda p: p.name):
-            sfn = _make_sfn(child.name, dir_sfns)
-            lfn = _lfn_entries(child.name, sfn)
-            if child.is_dir():
-                entries.extend(lfn)
-                sub_bytes, grand_dotdots = self._populate_dir(child, False, set())
-                sub_cluster, _ = self._alloc_chain(bytes(sub_bytes))
-                sec = self.data_start_sector + (sub_cluster - 2) * self.spc
-                off = sec * SECTOR_SIZE
-                struct.pack_into("<H", self.image, off + 26, sub_cluster)
-                for gd_off in grand_dotdots:
-                    struct.pack_into("<H", self.image, gd_off, sub_cluster)
-                child_dotdot_offsets.append(off + 32 + 26)
-                entries.extend(self._make_dirent(sfn, 0x10, sub_cluster, 0))
-            elif child.is_file():
-                data = child.read_bytes()
-                fc, sz = self._alloc_chain(data)
-                entries.extend(lfn)
-                entries.extend(self._make_dirent(sfn, 0x20, fc, sz))
+            if child.name.startswith("."):
+                continue
+            self._append_host_child(child, entries, child_dotdot_offsets, dir_sfns)
         return entries, child_dotdot_offsets
+
+    def _append_host_child(
+        self,
+        child: Path,
+        entries: bytearray,
+        child_dotdot_offsets: list[int],
+        dir_sfns: set[bytes],
+        *,
+        entry_name: str | None = None,
+    ) -> None:
+        name = entry_name or child.name
+        sfn = _make_sfn(name, dir_sfns)
+        lfn = _lfn_entries(name, sfn)
+        if child.is_dir():
+            entries.extend(lfn)
+            sub_bytes, grand_dotdots = self._populate_dir(child, False, set())
+            sub_cluster, _ = self._alloc_chain(bytes(sub_bytes))
+            sec = self.data_start_sector + (sub_cluster - 2) * self.spc
+            off = sec * SECTOR_SIZE
+            struct.pack_into("<H", self.image, off + 26, sub_cluster)
+            for gd_off in grand_dotdots:
+                struct.pack_into("<H", self.image, gd_off, sub_cluster)
+            child_dotdot_offsets.append(off + 32 + 26)
+            entries.extend(self._make_dirent(sfn, 0x10, sub_cluster, 0))
+        elif child.is_file():
+            data = child.read_bytes()
+            fc, sz = self._alloc_chain(data)
+            entries.extend(lfn)
+            entries.extend(self._make_dirent(sfn, 0x20, fc, sz))
 
     def add_host_tree(self, src_dir: Path) -> None:
         if not src_dir.exists():
@@ -223,6 +240,17 @@ class Fat16PartitionBuilder:
         if len(root_bytes) > len(self._root_dir):
             raise RuntimeError(f"Root directory exceeds {self.root_entries} entries")
         self._root_dir[0 : len(root_bytes)] = root_bytes
+
+    def add_mapped_root_entries(self, items: list[tuple[str, Path]]) -> None:
+        """Populate root directory from explicit (guest_name, host_path) pairs without staging copies."""
+        entries = bytearray()
+        dotdots: list[int] = []
+        for guest_name, host_path in items:
+            if host_path.exists():
+                self._append_host_child(host_path, entries, dotdots, self._root_sfns, entry_name=guest_name)
+        if len(entries) > len(self._root_dir):
+            raise RuntimeError(f"Root directory exceeds {self.root_entries} entries")
+        self._root_dir[0 : len(entries)] = entries
 
     def finalize(self) -> bytes:
         # Write FAT1 and FAT2
@@ -304,3 +332,166 @@ def build_nand_fat_image(
         f.write(p2_bytes)
 
     return total_sectors
+
+
+def build_sd_fat_image(
+    out_path: Path,
+    pack_dir: Path | None = None,
+    *,
+    extra_tree: Path | None = None,
+    total_sectors: int = 655_360,
+    sectors_per_cluster: int = 16,
+) -> int:
+    """Create an MBR + single FAT16B TF/SD card image populated with bbk_i518_pack data."""
+    part1_lba = 63
+    part1_secs = total_sectors - part1_lba
+
+    root_items: list[tuple[str, Path]] = []
+    if pack_dir is not None and pack_dir.exists():
+        for host_name, guest_name in (
+            ("i518系统文件", "系统文件"),
+            ("i518主题", "主题"),
+            ("i518 壁纸", "壁纸"),
+        ):
+            src = pack_dir / host_name
+            if src.exists():
+                root_items.append((guest_name, src))
+    if extra_tree is not None and extra_tree.exists():
+        for item in sorted(extra_tree.iterdir(), key=lambda p: p.name):
+            root_items.append((item.name, item))
+
+    p1 = Fat16PartitionBuilder(total_sectors=part1_secs, sectors_per_cluster=sectors_per_cluster)
+    p1.add_mapped_root_entries(root_items)
+    p1_bytes = p1.finalize()
+
+    mbr = bytearray(SECTOR_SIZE)
+    struct.pack_into("<BBBBBBBBII", mbr, 0x1BE, 0x00, 1, 1, 0, 0x06, 254, 63, 255, part1_lba, part1_secs)
+    mbr[510:512] = b"\x55\xAA"
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "wb") as f:
+        f.write(mbr)
+        f.write(b"\x00" * ((part1_lba - 1) * SECTOR_SIZE))
+        f.write(p1_bytes)
+
+    return total_sectors
+
+
+class SectorReadable(Protocol):
+    def read_sectors(self, sector: int, count: int) -> bytes | None: ...
+
+
+def _parse_fat_dir(raw: bytes) -> list[tuple[str, str, int, int, int]]:
+    """Return [(lfn_or_sfn, sfn, attr, first_cluster, size)] for valid entries."""
+    out: list[tuple[str, str, int, int, int]] = []
+    lfn_parts: list[tuple[int, bytes]] = []
+    for off in range(0, len(raw), 32):
+        ent = raw[off : off + 32]
+        if len(ent) < 32 or ent[0] == 0x00:
+            break
+        if ent[0] == 0xE5:
+            lfn_parts.clear()
+            continue
+        attr = ent[11]
+        if attr == 0x0F:
+            seq = ent[0] & 0x1F
+            part = ent[1:11] + ent[14:26] + ent[28:32]
+            lfn_parts.append((seq, part))
+            continue
+        if attr & 0x08:
+            lfn_parts.clear()
+            continue
+        stem = ent[0:8].decode("ascii", errors="ignore").rstrip()
+        ext = ent[8:11].decode("ascii", errors="ignore").rstrip()
+        sfn = f"{stem}.{ext}" if ext else stem
+        first_cluster, size = struct.unpack_from("<HI", ent, 26)
+        if lfn_parts:
+            ordered = b"".join(p for _, p in sorted(lfn_parts, key=lambda x: x[0]))
+            u16 = ordered.split(b"\x00\x00", 1)[0]
+            if len(u16) % 2:
+                u16 += b"\x00"
+            lfn = u16.decode("utf-16le", errors="ignore")
+            lfn_parts.clear()
+        else:
+            lfn = sfn
+        out.append((lfn, sfn, attr, first_cluster, size))
+    return out
+
+
+def read_fat16_file_from_disk(
+    disk: SectorReadable | bytes | bytearray | memoryview,
+    part_lba: int,
+    rel_path: str,
+) -> bytes | None:
+    """Read a guest file by relative path from a FAT16 partition starting at `part_lba`."""
+
+    def _read_sec(lba: int, cnt: int) -> bytes | None:
+        if hasattr(disk, "read_sectors"):
+            return disk.read_sectors(lba, cnt)  # type: ignore[union-attr]
+        start = lba * SECTOR_SIZE
+        end = start + cnt * SECTOR_SIZE
+        raw_buf = bytes(disk[start:end])  # type: ignore[index]
+        return raw_buf if len(raw_buf) == cnt * SECTOR_SIZE else None
+
+    bpb = _read_sec(part_lba, 1)
+    if bpb is None or len(bpb) < 62:
+        return None
+    bps, spc, rsv, nfats, root_ents, _, _, fat_secs = struct.unpack_from("<HBHBHHBH", bpb, 11)
+    if bps != SECTOR_SIZE or spc == 0 or fat_secs == 0:
+        return None
+
+    fat_lba = part_lba + rsv
+    root_lba = fat_lba + nfats * fat_secs
+    root_secs = (root_ents * 32 + bps - 1) // bps
+    data_lba = root_lba + root_secs
+
+    fat_raw = _read_sec(fat_lba, fat_secs)
+    if fat_raw is None:
+        return None
+    fat16 = struct.unpack(f"<{len(fat_raw) // 2}H", fat_raw)
+
+    def _read_chain(first_clus: int, limit_bytes: int | None = None) -> bytes:
+        buf = bytearray()
+        cur = first_clus
+        seen = 0
+        max_clus = len(fat16)
+        while 2 <= cur < 0xFFF8 and cur < max_clus and seen < max_clus:
+            sec = _read_sec(data_lba + (cur - 2) * spc, spc)
+            if sec is None:
+                break
+            buf.extend(sec)
+            if limit_bytes is not None and len(buf) >= limit_bytes:
+                return bytes(buf[:limit_bytes])
+            cur = fat16[cur]
+            seen += 1
+        return bytes(buf[:limit_bytes] if limit_bytes is not None else buf)
+
+    parts = [p for p in rel_path.replace("\\", "/").split("/") if p]
+    if not parts:
+        return None
+
+    dir_bytes = _read_sec(root_lba, root_secs)
+    if dir_bytes is None:
+        return None
+
+    for idx, part in enumerate(parts):
+        needle = part.casefold()
+        matched = None
+        for lfn, sfn, attr, clus, size in _parse_fat_dir(dir_bytes):
+            if lfn.casefold() == needle or sfn.casefold() == needle:
+                matched = (attr, clus, size)
+                break
+        if matched is None:
+            return None
+        attr, clus, size = matched
+        is_last = idx == len(parts) - 1
+        if is_last:
+            if attr & 0x10:
+                return None
+            if size == 0 or clus < 2:
+                return b""
+            return _read_chain(clus, size)
+        if not (attr & 0x10) or clus < 2:
+            return None
+        dir_bytes = _read_chain(clus)
+    return None

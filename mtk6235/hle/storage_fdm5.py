@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import mmap
 import struct
 from pathlib import Path
 
@@ -9,6 +10,15 @@ from ..symbols import SymbolTable
 from .hooks import HookManager
 
 SECTOR_SIZE = 512
+
+# RTFiles-32 FS_SdDrv table entries in primary ROM (verified at 0xf05083d0)
+_SD_DRV_MOUNT_DEVICE = 0x001045B4
+_SD_DRV_SHUTDOWN = 0x0015D270
+_SD_DRV_READ_SECTORS = 0x0011B8A0
+_SD_DRV_WRITE_SECTORS = 0x0016C760
+_SD_DRV_MEDIA_CHANGED = 0x001041B0
+_SD_DRV_DISCARD_SECTORS = 0x00047D9C
+_SD_DRV_GET_GEOMETRY = 0x0006E990
 
 
 class VirtualNandDisk:
@@ -22,13 +32,13 @@ class VirtualNandDisk:
         self.mounted = False
 
     def read_sectors(self, sector: int, count: int) -> bytes | None:
-        if sector < 0 or sector + count > self.total_sectors:
+        if sector < 0 or count < 0 or sector + count > self.total_sectors:
             return None
         start = sector * SECTOR_SIZE
         return bytes(self.data[start : start + count * SECTOR_SIZE])
 
     def write_sectors(self, sector: int, count: int, buf: bytes) -> bool:
-        if sector < 0 or sector + count > self.total_sectors:
+        if sector < 0 or count < 0 or sector + count > self.total_sectors:
             return False
         if len(buf) != count * SECTOR_SIZE:
             return False
@@ -40,7 +50,61 @@ class VirtualNandDisk:
         self.image_path.write_bytes(self.data)
 
 
-def install_fdm5_hooks(hooks: HookManager, syms: SymbolTable, disk: VirtualNandDisk) -> None:
+class VirtualBlockDisk:
+    """mmap-backed 512-byte sector virtual disk suitable for large TF/SD card images."""
+
+    def __init__(self, image_path: str | Path) -> None:
+        self.image_path = Path(image_path)
+        self._file = open(self.image_path, "r+b")
+        self._mm = mmap.mmap(self._file.fileno(), 0)
+        self.size = len(self._mm)
+        assert self.size % SECTOR_SIZE == 0
+        self.total_sectors = self.size // SECTOR_SIZE
+        self.mounted = False
+
+    def read_sectors(self, sector: int, count: int) -> bytes | None:
+        if sector < 0 or count < 0 or sector + count > self.total_sectors or self._mm.closed:
+            return None
+        start = sector * SECTOR_SIZE
+        return self._mm[start : start + count * SECTOR_SIZE]
+
+    def write_sectors(self, sector: int, count: int, buf: bytes) -> bool:
+        if sector < 0 or count < 0 or sector + count > self.total_sectors or self._mm.closed:
+            return False
+        if len(buf) != count * SECTOR_SIZE:
+            return False
+        start = sector * SECTOR_SIZE
+        self._mm[start : start + len(buf)] = buf
+        return True
+
+    def flush(self) -> None:
+        if not self._mm.closed:
+            self._mm.flush()
+
+    def close(self) -> None:
+        if not self._mm.closed:
+            self._mm.flush()
+            self._mm.close()
+        if not self._file.closed:
+            self._file.close()
+
+
+def _fill_partition_geometry(uc: Uc, total_sectors: int, geom_ptr: int, media_ptr: int) -> None:
+    geom = bytearray(16)
+    geom[2] = 1
+    struct.pack_into("<I", geom, 12, total_sectors)
+    uc.mem_write(geom_ptr, bytes(geom))
+    if media_ptr:
+        uc.mem_write(media_ptr, b"\xF8")
+
+
+def install_fdm5_hooks(
+    hooks: HookManager,
+    syms: SymbolTable,
+    disk: VirtualNandDisk,
+    *,
+    enable_sd: bool = False,
+) -> None:
     def _mount(uc: Uc, _a: int) -> int:
         drive_data, dev_num, dev_type, flags = hooks.read_args4(uc)
         disk.mounted = True
@@ -74,13 +138,7 @@ def install_fdm5_hooks(hooks: HookManager, syms: SymbolTable, disk: VirtualNandD
 
     def _get_disk_geometry(uc: Uc, _a: int) -> int:
         _drive_data, geom_ptr, media_ptr, _ = hooks.read_args4(uc)
-        # FS_PartitionRecord (16 bytes): BootIndicator=0, StartHead=0, StartSector=1, ..., Sectors=total_sectors
-        geom = bytearray(16)
-        geom[2] = 1
-        struct.pack_into("<I", geom, 12, disk.total_sectors)
-        uc.mem_write(geom_ptr, bytes(geom))
-        if media_ptr:
-            uc.mem_write(media_ptr, b"\xF8")
+        _fill_partition_geometry(uc, disk.total_sectors, geom_ptr, media_ptr)
         return 0
 
     def _reg(name: str, cb) -> None:
@@ -103,6 +161,61 @@ def install_fdm5_hooks(hooks: HookManager, syms: SymbolTable, disk: VirtualNandD
     _reg("FDM5_GetDiskGeometry", _get_disk_geometry)
     _patch0("FDM5_LowLevelFormat")
 
-    mr = syms.get_symbol("MountRemovableDevice")
-    if mr is not None:
-        hooks.patch_return("MountRemovableDevice", mr.addr, retval=0, thumb=(mr.kind == "T"))
+    if not enable_sd:
+        mr = syms.get_symbol("MountRemovableDevice")
+        if mr is not None:
+            hooks.patch_return("MountRemovableDevice", mr.addr, retval=0, thumb=(mr.kind == "T"))
+
+
+def install_sd_card_hooks(hooks: HookManager, syms: SymbolTable, sd_disk: VirtualBlockDisk) -> None:
+    """Mount virtual TF/SD card (`E:\\`) at RTFiles-32 FS_SdDrv + MSDC driver level."""
+
+    def _sd_mount(uc: Uc, _a: int) -> int:
+        drive_data, dev_num, dev_type, flags = hooks.read_args4(uc)
+        sd_disk.mounted = True
+        print(
+            f"[SD] MountDevice(drive=0x{drive_data:08x}, dev={dev_num}, type={dev_type}, flags=0x{flags:x})"
+            f" -> 512 ({sd_disk.total_sectors} sectors)"
+        )
+        return SECTOR_SIZE
+
+    def _sd_shutdown(uc: Uc, _a: int) -> int:
+        sd_disk.flush()
+        return 0
+
+    def _sd_read(uc: Uc, _a: int) -> int:
+        _drive_data, sector, count, buf_ptr = hooks.read_args4(uc)
+        raw = sd_disk.read_sectors(sector, count)
+        if raw is None:
+            return 0xFFFFFFF7
+        uc.mem_write(buf_ptr, raw)
+        return 0
+
+    def _sd_write(uc: Uc, _a: int) -> int:
+        _drive_data, sector, count, buf_ptr = hooks.read_args4(uc)
+        raw = bytes(uc.mem_read(buf_ptr, count * SECTOR_SIZE))
+        if not sd_disk.write_sectors(sector, count, raw):
+            return 0xFFFFFFF7
+        return 0
+
+    def _sd_geom(uc: Uc, _a: int) -> int:
+        _drive_data, geom_ptr, media_ptr, _ = hooks.read_args4(uc)
+        _fill_partition_geometry(uc, sd_disk.total_sectors, geom_ptr, media_ptr)
+        return 0
+
+    hooks.register("SD_MountDevice", _SD_DRV_MOUNT_DEVICE, _sd_mount, thumb=True)
+    hooks.register("SD_ShutDown", _SD_DRV_SHUTDOWN, _sd_shutdown, thumb=True)
+    hooks.register("SD_ReadSectors", _SD_DRV_READ_SECTORS, _sd_read, thumb=True)
+    hooks.register("SD_WriteSectors", _SD_DRV_WRITE_SECTORS, _sd_write, thumb=True)
+    hooks.patch_return("SD_MediaChanged", _SD_DRV_MEDIA_CHANGED, retval=0, thumb=True)
+    hooks.patch_return("SD_DiscardSectors", _SD_DRV_DISCARD_SECTORS, retval=0, thumb=True)
+    hooks.register("SD_GetDiskGeometry", _SD_DRV_GET_GEOMETRY, _sd_geom, thumb=True)
+
+    for sym_name, retval in (
+        ("MSDC_GetCardStatus", 0),
+        ("MSDC_Initialize", None),
+        ("MSDC_GetMediaChanged", 0),
+    ):
+        sym = syms.get_symbol(sym_name)
+        if sym is not None and not hooks.is_handled(sym.addr):
+            hooks.patch_return(sym_name, sym.addr, retval=retval, thumb=(sym.kind == "T"))

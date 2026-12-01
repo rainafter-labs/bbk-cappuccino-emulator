@@ -136,6 +136,44 @@ def test_hook_manager_patch_return_and_oneshot_bkpt() -> None:
     assert uc.reg_read(UC_ARM_REG_R0 + 2) == 9  # R2 incremented 3 times across restored instruction
 
 
+def test_hook_manager_passthrough_bkpt() -> None:
+    uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+    uc.ctl_set_cpu_model(UC_CPU_ARM_926)
+    buf = ctypes.create_string_buffer(0x10000)
+    uc.mem_map_ptr(0x00000000, 0x10000, UC_PROT_ALL, ctypes.addressof(buf))
+
+    # Caller at 0x0000: MOVS R0, #1; BL 0x0200; BL 0x0200; B .
+    uc.mem_write(0x0000, struct.pack("<HHHHHH", 0x2001, 0xF000, 0xF8FD, 0xF000, 0xF8FB, 0xE7FE))
+    # Thumb callee at 0x0200: ADDS R0, #10; BX LR
+    uc.mem_write(0x0200, struct.pack("<HH", 0x300A, 0x4770))
+
+    hooks = HookManager(uc)
+    observed: list[int] = []
+    hooks.register(
+        "pass_add10",
+        0x0200,
+        lambda u, _a: observed.append(u.reg_read(UC_ARM_REG_R0)),
+        thumb=True,
+        passthrough=True,
+    )
+
+    pc = 0x0001
+    for _ in range(10):
+        hooks.pending_resume_pc = None
+        hooks.pending_step_over = None
+        uc.emu_start(pc, 0x000A, count=50)
+        if hooks.pending_step_over is not None:
+            pc = hooks.complete_step_over()
+        elif hooks.pending_resume_pc is not None:
+            pc = hooks.pending_resume_pc
+        else:
+            break
+
+    assert observed == [1, 11]
+    assert uc.reg_read(UC_ARM_REG_R0) == 21
+    assert hooks.hit_counts["pass_add10"] == 2
+
+
 def test_machine_dual_alias_and_dp0_loaded() -> None:
     m = MT6235Machine(FW_DIR)
     # Dual-alias test on unused RAM offset in upper 32MB

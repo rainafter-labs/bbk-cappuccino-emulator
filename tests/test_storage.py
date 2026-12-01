@@ -3,8 +3,8 @@ from __future__ import annotations
 import struct
 from pathlib import Path
 
-from mtk6235.hle.storage_fdm5 import SECTOR_SIZE, VirtualNandDisk
-from mtk6235.storage.mkdisk import build_nand_fat_image
+from mtk6235.hle.storage_fdm5 import SECTOR_SIZE, VirtualBlockDisk, VirtualNandDisk
+from mtk6235.storage.mkdisk import build_nand_fat_image, build_sd_fat_image, read_fat16_file_from_disk
 
 FW_DIR = Path(__file__).resolve().parent.parent / "firmware"
 
@@ -100,3 +100,35 @@ def test_build_nand_fat_image_and_virtual_disk(tmp_path: Path) -> None:
     assert disk.write_sectors(scratch_sector, 1, payload)
     assert disk.read_sectors(scratch_sector, 1) == payload
     assert disk.read_sectors(total_sectors, 1) is None
+
+
+def test_sd_fat_image_and_guest_file_reader(tmp_path: Path) -> None:
+    sd_src = tmp_path / "sd_src"
+    (sd_src / "系统文件" / "Englishto").mkdir(parents=True)
+    p1 = b"DZD_DIALOGUE_PAYLOAD_" + bytes(range(64))
+    p2 = b"PHONENUM_QUERY_DATA_" * 16
+    (sd_src / "系统文件" / "Englishto" / "1在餐厅中（1）.dzd").write_bytes(p1)
+    (sd_src / "系统文件" / "PhoneNumberQuery.dat").write_bytes(p2)
+
+    sd_img = tmp_path / "sd.img"
+    total_secs = build_sd_fat_image(
+        sd_img,
+        pack_dir=None,
+        extra_tree=sd_src,
+        total_sectors=40_000,
+        sectors_per_cluster=4,
+    )
+    assert total_secs == 40_000
+
+    sd = VirtualBlockDisk(sd_img)
+    try:
+        assert read_fat16_file_from_disk(sd, 63, r"系统文件\Englishto\1在餐厅中（1）.dzd") == p1
+        assert read_fat16_file_from_disk(sd, 63, "系统文件/PhoneNumberQuery.dat") == p2
+        assert read_fat16_file_from_disk(sd, 63, "系统文件/missing.bin") is None
+
+        buf = b"SDTEST01" * 64
+        assert sd.write_sectors(12, 1, buf)
+        assert sd.read_sectors(12, 1) == buf
+        sd.flush()
+    finally:
+        sd.close()

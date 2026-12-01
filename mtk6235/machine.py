@@ -14,9 +14,11 @@ from unicorn.arm_const import (
 )
 
 from .diagnostics import Diagnostics, format_regs
+from .hle.audio import AudioController, install_audio_hooks
 from .hle.boot_mmu import install_boot_mmu_hooks
 from .hle.hooks import HookManager
-from .hle.storage_fdm5 import VirtualNandDisk, install_fdm5_hooks
+from .hle.storage_fdm5 import VirtualBlockDisk, VirtualNandDisk, install_fdm5_hooks, install_sd_card_hooks
+from .hle.virtual_sim import VirtualSimCard, install_virtual_sim_hooks
 from .mmio.bus import MmioBus
 from .mmio.cirq import CirqDevice
 from .mmio.dsp_idma import DspIdmaDevice, ShareDspDevice
@@ -25,7 +27,12 @@ from .mmio.lcd import LcdDevice
 from .mmio.sim import SimDevice
 from .mmio.system import create_system_devices
 from .mmio.timer import GptDevice, RtcDevice, TdmaBaseDevice
-from .storage.mkdisk import build_nand_fat_image
+from .storage.mkdisk import (
+    DEFAULT_SD_PACK_DIR,
+    build_nand_fat_image,
+    build_sd_fat_image,
+    read_fat16_file_from_disk,
+)
 from .symbols import SymbolTable
 
 RAM_32MB = 32 * 1024 * 1024
@@ -66,6 +73,11 @@ class MT6235Machine:
         firmware_dir: str | Path,
         *,
         disk_path: str | Path | None = None,
+        sd_path: str | Path | None = None,
+        sd_pack_dir: str | Path | None = None,
+        enable_sd: bool = True,
+        enable_virtual_sim: bool = True,
+        enable_audio: bool = False,
         trace_mmio: bool = False,
         dump_fb: str | Path | None = None,
         on_frame: Callable[[bytes], None] | None = None,
@@ -75,6 +87,7 @@ class MT6235Machine:
         self._on_frame = on_frame
         self.syms = SymbolTable.from_file(self.firmware_dir / "i518B_C_4.08.sym")
 
+        explicit_disk = disk_path is not None
         if disk_path is None:
             disk_path = self.firmware_dir.parent / "nand_fat.img"
         disk_path = Path(disk_path)
@@ -82,6 +95,29 @@ class MT6235Machine:
             rar = self.firmware_dir / "i518B_C_4.08.rar"
             build_nand_fat_image(disk_path, rar_path=rar if rar.exists() else None)
         self.disk = VirtualNandDisk(disk_path)
+
+        self.sd_disk: VirtualBlockDisk | None = None
+        if enable_sd:
+            resolved_sd: Path | None = None
+            resolved_pack: Path | None = Path(sd_pack_dir) if sd_pack_dir is not None else None
+            if sd_path is not None:
+                resolved_sd = Path(sd_path)
+                if not resolved_sd.exists() and resolved_pack is not None and resolved_pack.exists():
+                    print(f"[SD] Building virtual TF card image at {resolved_sd} from {resolved_pack}...")
+                    build_sd_fat_image(resolved_sd, pack_dir=resolved_pack)
+            elif not explicit_disk:
+                resolved_sd = self.firmware_dir.parent / "sd_card.img"
+                if resolved_pack is None:
+                    local_pack = self.firmware_dir.parent / "sd_pack"
+                    if local_pack.exists():
+                        resolved_pack = local_pack
+                    elif DEFAULT_SD_PACK_DIR.exists():
+                        resolved_pack = DEFAULT_SD_PACK_DIR
+                if not resolved_sd.exists() and resolved_pack is not None and resolved_pack.exists():
+                    print(f"[SD] Building 320 MiB virtual TF card image at {resolved_sd} from {resolved_pack}...")
+                    build_sd_fat_image(resolved_sd, pack_dir=resolved_pack)
+            if resolved_sd is not None and resolved_sd.exists():
+                self.sd_disk = VirtualBlockDisk(resolved_sd)
 
         self.uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
         self.uc.ctl_set_cpu_model(UC_CPU_ARM_926)
@@ -111,7 +147,18 @@ class MT6235Machine:
         self.share_bus.attach(self.uc)
 
         self.cp15 = install_boot_mmu_hooks(self.hooks, self.syms)
-        install_fdm5_hooks(self.hooks, self.syms, self.disk)
+        install_fdm5_hooks(self.hooks, self.syms, self.disk, enable_sd=(self.sd_disk is not None))
+        if self.sd_disk is not None:
+            install_sd_card_hooks(self.hooks, self.syms, self.sd_disk)
+        self.virtual_sim: VirtualSimCard | None = (
+            install_virtual_sim_hooks(self.hooks, self.syms) if enable_virtual_sim else None
+        )
+        self.audio: AudioController = install_audio_hooks(
+            self.hooks,
+            self.syms,
+            self.read_guest_file,
+            enable_audio=enable_audio,
+        )
 
         self.pc = 0x00000000
         self.total_steps = 0
@@ -128,6 +175,24 @@ class MT6235Machine:
     @property
     def virtual_time_s(self) -> float:
         return self.tdma_ticks * TDMA_TICK_SECONDS
+
+    def read_guest_file(self, guest_path: str) -> bytes | None:
+        """Read a guest file by MTK drive path (`C:\\...`, `D:\\...`, `E:\\...`) from virtual disks."""
+        cleaned = guest_path.strip().replace("/", "\\")
+        if len(cleaned) < 3 or cleaned[1] != ":":
+            return None
+        drive = cleaned[0].upper()
+        rel = cleaned[2:].lstrip("\\")
+        if not rel:
+            return None
+        if drive == "C":
+            return read_fat16_file_from_disk(self.disk, 63, rel)
+        if drive == "D":
+            data = read_fat16_file_from_disk(self.disk, 65536, rel)
+            return data if data is not None else read_fat16_file_from_disk(self.disk, 63, rel)
+        if drive == "E" and self.sd_disk is not None:
+            return read_fat16_file_from_disk(self.sd_disk, 63, rel)
+        return None
 
     def _register_devices(self) -> None:
         for base, size, dev in create_system_devices():
@@ -232,6 +297,10 @@ class MT6235Machine:
         self.uc.mem_map_ptr(0x50000000, 64 * 1024, UC_PROT_ALL, ctypes.addressof(self._itcm_buf))
         self.uc.mem_map_ptr(0x50100000, 128 * 1024, UC_PROT_ALL, ctypes.addressof(self._dtcm_buf))
 
+        # UART VFIFO / RMMI DMA ring buffer window (prevents unmapped write faults on AT output)
+        self._uart_vfifo_buf = ctypes.create_string_buffer(64 * 1024)
+        self.uc.mem_map_ptr(0x61000000, 64 * 1024, UC_PROT_ALL, ctypes.addressof(self._uart_vfifo_buf))
+
     def _load_firmware(self) -> None:
         rom_bytes = (self.firmware_dir / "ROM").read_bytes()
         sec_bytes = (self.firmware_dir / "SECONDARY_ROM").read_bytes()
@@ -282,13 +351,14 @@ class MT6235Machine:
         if self._rtos_started:
             self._maybe_inject_irq()
         self.hooks.pending_resume_pc = None
+        self.hooks.pending_step_over = None
         self.hooks.unhandled_intr = None
         self._yielded_in_idle = False
         start_pc = self.pc
         try:
             self.uc.emu_start(start_pc, 0xFFFFFFFE, count=count)
         except UcError as exc:
-            used = 64 if self.hooks.pending_resume_pc is not None else count
+            used = 64 if (self.hooks.pending_resume_pc is not None or self.hooks.pending_step_over is not None) else count
             self.total_steps += used
             if self.diag.fatal_error is None:
                 self.diag.fatal_error = f"UcError at PC=0x{self.pc:08x}: {exc}"
@@ -301,9 +371,25 @@ class MT6235Machine:
             return False, 64
 
         if self.diag.fatal_error is not None:
-            used = 64 if self.hooks.pending_resume_pc is not None else count
+            used = 64 if (self.hooks.pending_resume_pc is not None or self.hooks.pending_step_over is not None) else count
             self.total_steps += used
             return False, used
+
+        if self.hooks.pending_step_over is not None:
+            try:
+                self.pc = self.hooks.complete_step_over()
+            except UcError as exc:
+                self.total_steps += 64
+                if self.diag.fatal_error is None:
+                    self.diag.fatal_error = f"UcError during step-over at PC=0x{self.pc:08x}: {exc}"
+                return False, 64
+            if self.diag.fatal_error is not None:
+                self.total_steps += 64
+                return False, 64
+            used = 64
+            self.total_steps += used
+            self._advance_timers(used)
+            return True, used
 
         if self._yielded_in_idle:
             used = min(count, 50_000)
