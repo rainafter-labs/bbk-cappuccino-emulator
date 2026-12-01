@@ -16,6 +16,7 @@ from unicorn.arm_const import (
 from .diagnostics import Diagnostics, format_regs
 from .hle.audio import AudioController, install_audio_hooks
 from .hle.boot_mmu import install_boot_mmu_hooks
+from .hle.camera import CameraController, install_camera_hooks
 from .hle.hooks import HookManager
 from .hle.ilm import HLE_TRAMPOLINE_BASE, HLE_TRAMPOLINE_SIZE, GuestIlmInjector
 from .hle.storage_fdm5 import VirtualBlockDisk, VirtualNandDisk, install_fdm5_hooks, install_sd_card_hooks
@@ -79,6 +80,8 @@ class MT6235Machine:
         enable_sd: bool = True,
         enable_virtual_sim: bool = False,
         enable_audio: bool = False,
+        enable_camera: bool = True,
+        camera_device: str | None = None,
         trace_mmio: bool = False,
         dump_fb: str | Path | None = None,
         on_frame: Callable[[bytes], None] | None = None,
@@ -162,6 +165,14 @@ class MT6235Machine:
             self.syms,
             self.read_guest_file,
             enable_audio=enable_audio,
+        )
+        self.camera: CameraController = install_camera_hooks(
+            self.hooks,
+            self.syms,
+            self.lcd,
+            self.uc,
+            camera_device=camera_device,
+            enable_camera=enable_camera,
         )
 
         self.pc = 0x00000000
@@ -333,6 +344,7 @@ class MT6235Machine:
             self.tdma.tick_32k(150)
             self.cirq.raise_code(1)
             self.gpt.tick(ticks=5)
+            self.camera.on_frame_tick(self.tdma_ticks)
 
     def _is_idle_pc(self, pc: int) -> bool:
         clean = pc & ~1

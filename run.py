@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 
 from mtk6235.machine import MT6235Machine
@@ -74,11 +75,26 @@ def main() -> int:
     )
     parser.add_argument("--no-sim", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--no-audio", action="store_true", help="Disable host audio playback")
+    parser.add_argument(
+        "--camera",
+        default=None,
+        help="Host V4L2 camera device (e.g. /dev/video0) or 'synthetic' (default: /dev/video0 in GUI mode if available)",
+    )
+    parser.add_argument("--no-camera", action="store_true", help="Disable camera HLE redirection")
     args = parser.parse_args()
 
     fw_dir = Path(args.firmware)
     if not fw_dir.exists():
         raise FileNotFoundError(f"Firmware directory not found: {fw_dir}")
+
+    if args.no_camera:
+        camera_dev = None
+    elif args.camera is not None:
+        camera_dev = args.camera
+    elif not args.headless and os.path.exists("/dev/video0"):
+        camera_dev = "/dev/video0"
+    else:
+        camera_dev = "synthetic"
 
     enable_vsim = bool(args.virtual_sim and not args.no_sim)
     machine = MT6235Machine(
@@ -88,6 +104,8 @@ def main() -> int:
         enable_sd=not args.no_sd,
         enable_virtual_sim=enable_vsim,
         enable_audio=(not args.headless) and (not args.no_audio),
+        enable_camera=not args.no_camera,
+        camera_device=camera_dev,
         trace_mmio=args.trace_mmio,
         dump_fb=args.dump_fb,
     )
@@ -115,6 +133,8 @@ def main() -> int:
             print(machine.status_summary())
             return 0 if machine.diag.fatal_error is None else 1
         finally:
+            if getattr(machine, "camera", None) is not None:
+                machine.camera.shutdown()
             machine.audio.shutdown()
             machine.disk.flush()
             if machine.sd_disk is not None:

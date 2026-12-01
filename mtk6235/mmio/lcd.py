@@ -81,6 +81,22 @@ def _copy_surface_into(surf: pygame.Surface, dst: bytearray, w: int, h: int, bpp
                 dst[dst_off : dst_off + row_bytes] = mv[src_off : src_off + row_bytes]
 
 
+def _apply_layer_rotate(surf: pygame.Surface, rot: int) -> pygame.Surface:
+    """Apply MT6235 LCD_LCON bits 13..11 layer mirror/rotation transform."""
+    if rot == 0:
+        return surf
+    if rot >= 4:
+        surf = pygame.transform.flip(surf, True, False)
+        rot &= 3
+    if rot == 1:
+        return pygame.transform.rotate(surf, -90)
+    if rot == 2:
+        return pygame.transform.rotate(surf, 180)
+    if rot == 3:
+        return pygame.transform.rotate(surf, 90)
+    return surf
+
+
 class LcdDevice:
     """MT6235B LCD Controller at 0x90000000 (240x320 layered compositor + IRQ 16)."""
 
@@ -206,7 +222,18 @@ class LcdDevice:
                 src_off = ry * row_bytes
                 self._write_guest_bytes(w2m_addr + ry * stride_bytes, out[src_off : src_off + row_bytes])
 
-    def _composite_frame(self) -> None:
+    def refresh_display(self) -> None:
+        """Re-composite the active display layers without triggering W2M or LCD IRQ 16."""
+        if self.frame_count == 0:
+            return
+        wroicon = self._regs.get(0x0050, 0)
+        w2m_en = bool(wroicon & 0x4000)
+        lcm_en = bool(wroicon & 0x8000) or not w2m_en
+        if not lcm_en:
+            return
+        self._composite_frame(allow_w2m=False)
+
+    def _composite_frame(self, *, allow_w2m: bool = True) -> None:
         def _signed16(v: int) -> int:
             return v - 0x10000 if v > 0x7FFF else v
 
@@ -214,8 +241,8 @@ class LcdDevice:
         bg_rgb = ((bg >> 16) & 0xFF, (bg >> 8) & 0xFF, bg & 0xFF)
 
         wroicon = self._regs.get(0x0050, 0)
-        w2m_en = bool(wroicon & 0x4000)
-        lcm_en = bool(wroicon & 0x8000) or not w2m_en
+        w2m_en = allow_w2m and bool(wroicon & 0x4000)
+        lcm_en = bool(wroicon & 0x8000) or not bool(wroicon & 0x4000)
 
         wroiofs = self._regs.get(0x0054, 0x02000200)
         wroisize = self._regs.get(0x0060, 0)
@@ -257,9 +284,11 @@ class LcdDevice:
             if lw == 0 or lh == 0 or laddr == 0:
                 continue
 
+            rot = (lcon >> 11) & 0x7
+            dst_w, dst_h = (lh, lw) if (rot & 1) else (lw, lh)
             dst_x0 = _signed16(loffs & 0xFFFF) - LCD_ORIGIN
             dst_y0 = _signed16((loffs >> 16) & 0xFFFF) - LCD_ORIGIN
-            if dst_x0 >= rx1 or dst_x0 + lw <= rx0 or dst_y0 >= ry1 or dst_y0 + lh <= ry0:
+            if dst_x0 >= rx1 or dst_x0 + dst_w <= rx0 or dst_y0 >= ry1 or dst_y0 + dst_h <= ry0:
                 continue
 
             fmt = (lcon >> 9) & 0x3
@@ -275,17 +304,24 @@ class LcdDevice:
             if bpp == 2:
                 ls = self._get_surface("rgb565", lw, lh)
                 _write_surface_pixels(ls, raw, lw, lh, 2)
-                ls.set_colorkey(_RGB565_LUT[lkey & 0xFFFF] if src_key_en else None)
-                ls.set_alpha(opacity if opacity_en else None)
+                ckey = _RGB565_LUT[lkey & 0xFFFF] if src_key_en else None
             elif bpp == 3:
                 ls = self._get_surface("bgr24", lw, lh)
                 _write_surface_pixels(ls, raw, lw, lh, 3)
-                ls.set_colorkey(((lkey >> 16) & 0xFF, (lkey >> 8) & 0xFF, lkey & 0xFF) if src_key_en else None)
-                ls.set_alpha(opacity if opacity_en else None)
+                ckey = ((lkey >> 16) & 0xFF, (lkey >> 8) & 0xFF, lkey & 0xFF) if src_key_en else None
             else:
                 ls = self._get_surface("bgra32", lw, lh)
                 _write_surface_pixels(ls, raw, lw, lh, 4)
+                ckey = None
+
+            if rot != 0:
+                ls = _apply_layer_rotate(ls, rot)
+
+            if bpp == 4:
                 ls.set_alpha(opacity if opacity_en else 255)
+            else:
+                ls.set_colorkey(ckey)
+                ls.set_alpha(opacity if opacity_en else None)
 
             roi_surf.blit(ls, (dst_x0 - rx0, dst_y0 - ry0))
 

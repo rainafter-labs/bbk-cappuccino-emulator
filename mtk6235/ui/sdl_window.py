@@ -170,6 +170,7 @@ def run_sdl_loop(
 
             clock.tick(60)
     finally:
+        machine.camera.shutdown()
         machine.audio.shutdown()
         machine.disk.flush()
         if machine.sd_disk is not None:

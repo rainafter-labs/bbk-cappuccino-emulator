@@ -134,6 +134,13 @@ class ShareDspDevice:
         elif bgsnd_ctrl == 0x0003:
             self._write_u16(0x0100027C, 0x0000)
 
-        # PCM controller (DP_PCM_CTRL @ 0xA1000256)
+        # PCM controller (DP_PCM_CTRL @ 0xA1000256 & 0xA1000414)
         if self._read_u16(0x01000256) == 0x0800:
             self._write_u16(0x01000256, 0x0000)
+
+        # WAV/PCM playback handshake (0xA1000414: START 1 -> RUNNING 8, STOP/END -> IDLE 0)
+        pcm_ctrl = self._read_u16(0x01000414)
+        if pcm_ctrl == 0x0001:
+            self._write_u16(0x01000414, 0x0008)
+        elif pcm_ctrl in (0x0002, 0x0004, 0x0010):
+            self._write_u16(0x01000414, 0x0000)
