@@ -75,7 +75,7 @@ def test_build_nand_fat_image_and_virtual_disk(tmp_path: Path) -> None:
         root_raw = disk.read_sectors(root_lba, root_secs)
         assert root_raw is not None
         entries = _parse_fat_entries(root_raw)
-        assert {"@Java", "@hwp", "POWERONOFF.mp4", "Resource.irf"}.issubset(entries.keys())
+        assert {"@Java", "@hwp", "POWERONOFF.mp4", "Resource.irf", "test.txt"}.issubset(entries.keys())
 
         # Follow @Java subdirectory cluster chain and verify ENCRKEY + jars exist inside
         java_attr, java_cluster, _ = entries["@Java"]

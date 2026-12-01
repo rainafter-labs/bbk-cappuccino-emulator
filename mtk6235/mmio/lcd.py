@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 
 LCD_WIDTH = 240
 LCD_HEIGHT = 320
+LCD_ORIGIN = 512
 
 
 def _build_rgb565_lut() -> list[tuple[int, int, int]]:
@@ -69,15 +70,35 @@ class LcdDevice:
         return bytes(self._ram_buf[off:end])
 
     def _composite_frame(self) -> None:
-        # Clear canvas to ROI background color (LCD_WROI_BG @ +0x6c, 0xRRGGBB)
+        def _signed16(v: int) -> int:
+            return v - 0x10000 if v > 0x7FFF else v
+
+        # Clear only the active ROI window to LCD_WROI_BG (+0x6c, 0xRRGGBB),
+        # preserving outer pixels from previous frames on partial updates.
         bg = self._regs.get(0x006C, 0x000000)
         bg_px = bytes(((bg >> 16) & 0xFF, (bg >> 8) & 0xFF, bg & 0xFF))
-        canvas = bytearray(bg_px * (LCD_WIDTH * LCD_HEIGHT))
 
         wroicon = self._regs.get(0x0050, 0)
         wroiofs = self._regs.get(0x0054, 0x02000200)
-        roi_x = wroiofs & 0xFFFF
-        roi_y = (wroiofs >> 16) & 0xFFFF
+        wroisize = self._regs.get(0x0060, 0)
+        roi_x = _signed16(wroiofs & 0xFFFF) - LCD_ORIGIN
+        roi_y = _signed16((wroiofs >> 16) & 0xFFFF) - LCD_ORIGIN
+        roi_w = (wroisize & 0xFFFF) or LCD_WIDTH
+        roi_h = ((wroisize >> 16) & 0xFFFF) or LCD_HEIGHT
+
+        rx0, ry0 = max(0, roi_x), max(0, roi_y)
+        rx1, ry1 = min(LCD_WIDTH, roi_x + roi_w), min(LCD_HEIGHT, roi_y + roi_h)
+        if rx0 >= rx1 or ry0 >= ry1:
+            rx0, ry0, rx1, ry1 = 0, 0, LCD_WIDTH, LCD_HEIGHT
+
+        if rx0 == 0 and ry0 == 0 and rx1 == LCD_WIDTH and ry1 == LCD_HEIGHT:
+            canvas = bytearray(bg_px * (LCD_WIDTH * LCD_HEIGHT))
+        else:
+            canvas = bytearray(self.framebuffer)
+            row_fill = bg_px * (rx1 - rx0)
+            for dy in range(ry0, ry1):
+                start = (dy * LCD_WIDTH + rx0) * 3
+                canvas[start : start + len(row_fill)] = row_fill
 
         enabled = [i for i in range(6) if (wroicon & (1 << (31 - i))) != 0]
         if not enabled:
@@ -98,15 +119,10 @@ class LcdDevice:
             if lw == 0 or lh == 0 or laddr == 0:
                 continue
 
-            lx = loffs & 0xFFFF
-            ly = (loffs >> 16) & 0xFFFF
-            dst_x0 = lx - roi_x
-            dst_y0 = ly - roi_y
-            # Interpret signed offsets relative to ROI origin
-            if dst_x0 > 0x7FFF:
-                dst_x0 -= 0x10000
-            if dst_y0 > 0x7FFF:
-                dst_y0 -= 0x10000
+            lx = _signed16(loffs & 0xFFFF)
+            ly = _signed16((loffs >> 16) & 0xFFFF)
+            dst_x0 = lx - LCD_ORIGIN
+            dst_y0 = ly - LCD_ORIGIN
 
             fmt = (lcon >> 9) & 0x3
             opacity_en = bool((lcon >> 8) & 1)
@@ -121,14 +137,24 @@ class LcdDevice:
             lut = _RGB565_LUT
             key16 = lkey & 0xFFFF
 
-            x_start = max(0, -dst_x0)
-            x_end = min(lw, LCD_WIDTH - dst_x0)
-            y_start = max(0, -dst_y0)
-            y_end = min(lh, LCD_HEIGHT - dst_y0)
+            x_start = max(0, rx0 - dst_x0)
+            x_end = min(lw, rx1 - dst_x0)
+            y_start = max(0, ry0 - dst_y0)
+            y_end = min(lh, ry1 - dst_y0)
             if x_start >= x_end or y_start >= y_end:
                 continue
 
-            if fmt == 1 and not opacity_en and not src_key_en and x_start == 0 and x_end == lw and dst_x0 == 0 and lw == LCD_WIDTH:
+            if (
+                fmt == 1
+                and not opacity_en
+                and not src_key_en
+                and rx0 == 0
+                and rx1 == LCD_WIDTH
+                and x_start == 0
+                and x_end == lw
+                and dst_x0 == 0
+                and lw == LCD_WIDTH
+            ):
                 # Fast full-width RGB565 copy
                 out_pos = y_start * LCD_WIDTH * 3
                 for py in range(y_start, y_end):

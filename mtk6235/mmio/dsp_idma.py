@@ -83,6 +83,11 @@ class ShareDspDevice:
             self._write_u16(0x008A, 0)
 
     def on_frame_tick(self) -> None:
-        """Called per 4.615ms TDMA frame to acknowledge DSP watchdog at 0xA0000232."""
+        """Called per 4.615ms TDMA frame to advance DSP watchdog and audio SHERIF handshakes."""
         if self._read_u16(0x0232) != 0:
             self._write_u16(0x0232, 0)
+        aac_ctrl = self._read_u16(0x0100041E)
+        if aac_ctrl == 0x0006:  # ASP AAC START -> RUNNING
+            self._write_u16(0x0100041E, 0x0002)
+        elif aac_ctrl == 0x000E:  # ASP AAC STOP -> IDLE
+            self._write_u16(0x0100041E, 0x0000)

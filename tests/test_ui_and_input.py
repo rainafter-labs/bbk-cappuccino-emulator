@@ -107,3 +107,42 @@ def test_boot_renders_lcd_and_handles_keypad_irq(tmp_path: Path) -> None:
 
     assert machine.cirq.raised_counts.get(8, 0) >= 2
     assert machine.diag.fatal_error is None
+
+
+def test_lcd_partial_roi_preserves_outer_pixels() -> None:
+    ram = ctypes.create_string_buffer(2 * 1024 * 1024)
+    lcd = LcdDevice(ram_buf=ram)
+
+    # Layer 0: 240x320 solid blue RGB565 (0x001F) at 0x100000
+    fb_addr = 0x00100000
+    n_pixels = LCD_WIDTH * LCD_HEIGHT
+    blue_frame = (0x001F).to_bytes(2, "little") * n_pixels
+    ctypes.memmove(ctypes.addressof(ram) + fb_addr, blue_frame, len(blue_frame))
+
+    lcd.write(0x0054, 4, (512 << 16) | 512)  # LCD_WROIOFS = (512, 512) -> screen (0, 0)
+    lcd.write(0x0060, 4, (LCD_HEIGHT << 16) | LCD_WIDTH)  # LCD_WROISIZE
+    lcd.write(0x0070, 4, 0x0200)  # RGB565
+    lcd.write(0x0078, 4, (512 << 16) | 512)  # Layer 0 offset = (512, 512)
+    lcd.write(0x007C, 4, fb_addr)
+    lcd.write(0x0080, 4, (LCD_HEIGHT << 16) | LCD_WIDTH)
+    lcd.write(0x0050, 4, 0x80000000)  # enable Layer 0
+    lcd.write(0x000C, 4, 0x8000)
+
+    # Update framebuffer to solid red (0xF800), but trigger partial ROI update at screen (10, 20) 4x4
+    red_frame = (0xF800).to_bytes(2, "little") * n_pixels
+    ctypes.memmove(ctypes.addressof(ram) + fb_addr, red_frame, len(red_frame))
+    lcd.write(0x0054, 4, (532 << 16) | 522)  # (512+20, 512+10) -> screen (10, 20)
+    lcd.write(0x0060, 4, (4 << 16) | 4)      # 4x4 partial ROI
+    lcd.write(0x000C, 4, 0x8000)
+
+    def px(x: int, y: int) -> tuple[int, int, int]:
+        off = (y * LCD_WIDTH + x) * 3
+        return (lcd.framebuffer[off], lcd.framebuffer[off + 1], lcd.framebuffer[off + 2])
+
+    assert px(0, 0) == (0, 0, 255)
+    assert px(9, 20) == (0, 0, 255)
+    assert px(14, 23) == (0, 0, 255)
+    assert px(10, 19) == (0, 0, 255)
+    assert px(10, 24) == (0, 0, 255)
+    assert px(10, 20) == (255, 0, 0)
+    assert px(13, 23) == (255, 0, 0)

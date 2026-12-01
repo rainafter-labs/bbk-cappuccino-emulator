@@ -276,6 +276,11 @@ def build_nand_fat_image(
                 else:
                     shutil.copy2(item, dst)
 
+        # BBKCheckForDataCpy checks D:\test.txt to confirm factory data copy completion
+        marker = staging / "test.txt"
+        if not marker.exists():
+            marker.write_bytes(b"BBK_FACTORY_DATA_OK\n")
+
         p1 = Fat16PartitionBuilder(total_sectors=part1_secs, sectors_per_cluster=4)
         p1.add_host_tree(staging)
         p1_bytes = p1.finalize()

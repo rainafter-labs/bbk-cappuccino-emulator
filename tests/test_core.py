@@ -10,6 +10,7 @@ from unicorn.arm_const import UC_ARM_REG_CPSR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_
 
 from mtk6235.hle.hooks import HookManager
 from mtk6235.machine import MT6235Machine
+from mtk6235.mmio.dsp_idma import ShareDspDevice
 from mtk6235.mmio.system import SejDevice
 from mtk6235.symbols import SymbolTable
 
@@ -83,3 +84,16 @@ def test_sej_encrypt_decrypt_passthrough() -> None:
     sej.write(0x00C4, 4, sample)
     assert sej.read(0x00CC, 4) == sample
     assert sej.read(0x00D0, 4) == sample
+
+
+def test_share_dsp_aac_handshake() -> None:
+    dsp = ShareDspDevice()
+    dsp.write(0x0100041E, 2, 0x0006)
+    assert dsp.read(0x0100041E, 2) == 0x0006
+    dsp.on_frame_tick()
+    assert dsp.read(0x0100041E, 2) == 0x0002
+
+    dsp.write(0x0100041E, 2, 0x000E)
+    assert dsp.read(0x0100041E, 2) == 0x000E
+    dsp.on_frame_tick()
+    assert dsp.read(0x0100041E, 2) == 0x0000
