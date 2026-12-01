@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import struct
+from datetime import datetime
 
 from unicorn import UC_ARCH_ARM, UC_MODE_ARM, UC_PROT_ALL, Uc
 from unicorn.arm_const import (
@@ -16,7 +17,9 @@ from unicorn.arm_const import (
 )
 
 from mtk6235.mmio.cirq import CirqDevice
-from mtk6235.mmio.timer import TdmaBaseDevice
+from mtk6235.mmio.dsp_idma import ShareDspDevice
+from mtk6235.mmio.sim import SimDevice
+from mtk6235.mmio.timer import RtcDevice, TdmaBaseDevice
 
 
 def test_cirq_mask_sel_and_eoi() -> None:
@@ -162,3 +165,92 @@ def test_tdma_f32k_debounce_and_progress() -> None:
         if ((cur - first) & 0xFFFFFFFF) >= 2:
             break
     assert ((cur - first) & 0xFFFFFFFF) >= 2
+
+
+def test_sim_device_natr_and_simoff_irqs() -> None:
+    cirq = CirqDevice()
+    line = cirq.line_for_code(4)
+    assert line is not None
+    cirq.write(0x0040, 4, 1 << line)  # unmask SIM IRQ code 4
+
+    sim = SimDevice(cirq=cirq)
+    sim.write(SimDevice.SIM_IRQEN, 2, SimDevice.SIM_STS_NATR | SimDevice.SIM_STS_SIMOFF)
+
+    # Enable SIM controller (0 -> 1) -> NATR fires after 2 ticks
+    sim.write(SimDevice.SIM_CTRL, 2, 0x0001)
+    sim.on_frame_tick()
+    assert sim.irq_count == 0
+    assert sim.read(SimDevice.SIM_STS, 2) == 0
+
+    sim.on_frame_tick()
+    assert sim.irq_count == 1
+    assert cirq.raised_counts.get(4) == 1
+    assert sim.read(SimDevice.SIM_STS, 2) == SimDevice.SIM_STS_NATR
+    assert sim.read(SimDevice.SIM_STS, 2) == 0  # read-clear
+
+    cirq.write(0x007C, 4, line)
+
+    # Disable SIM controller (1 -> 0) -> SIMOFF fires after 1 tick
+    sim.write(SimDevice.SIM_CTRL, 2, 0x0000)
+    sim.on_frame_tick()
+    assert sim.irq_count == 2
+    assert cirq.raised_counts.get(4) == 2
+    assert sim.read(SimDevice.SIM_STS, 2) == SimDevice.SIM_STS_SIMOFF
+
+    # Masked IRQEN suppresses IRQ 4 while still latching SIM_STS
+    sim.write(SimDevice.SIM_IRQEN, 2, 0x0000)
+    sim.write(SimDevice.SIM_CTRL, 2, 0x0001)
+    sim.on_frame_tick()
+    sim.on_frame_tick()
+    assert sim.irq_count == 2
+    assert cirq.raised_counts.get(4) == 2
+    assert sim.read(SimDevice.SIM_STS, 2) == SimDevice.SIM_STS_NATR
+
+
+def test_rtc_device_valid_powerkey_and_alarm_defaults() -> None:
+    fixed = datetime(2026, 12, 1, 22, 30, 45)
+    rtc = RtcDevice(initial_time=fixed)
+    assert rtc.read(0x0050, 2) == 0xA357
+    assert rtc.read(0x0054, 2) == 0x67D2
+    assert rtc.read(0x0014, 2) == 45
+    assert rtc.read(0x0018, 2) == 30
+    assert rtc.read(0x001C, 2) == 22
+    assert rtc.read(0x0020, 2) == 1
+    assert rtc.read(0x0024, 2) == 3
+    assert rtc.read(0x0028, 2) == 12
+    assert rtc.read(0x002C, 2) == 26
+    assert 1 <= rtc.read(0x003C, 2) <= 31
+    assert 1 <= rtc.read(0x0040, 2) <= 7
+    assert 1 <= rtc.read(0x0044, 2) <= 12
+    assert rtc.read(0x0048, 2) == 26
+
+    # CBUSY (bit 6) in RTC_BBPU always reads 0
+    rtc.write(0x0000, 2, 0x0043)
+    assert rtc.read(0x0000, 2) == 0x0003
+
+    # Default RTC initialization keeps valid RTC_is_config_valid() ranges
+    live_rtc = RtcDevice()
+    assert live_rtc.read(0x0050, 2) == 0xA357
+    assert live_rtc.read(0x0054, 2) == 0x67D2
+    assert 0 <= live_rtc.read(0x0014, 2) <= 59
+    assert 0 <= live_rtc.read(0x0018, 2) <= 59
+    assert 0 <= live_rtc.read(0x001C, 2) <= 23
+    assert 1 <= live_rtc.read(0x0020, 2) <= 31
+    assert 1 <= live_rtc.read(0x0024, 2) <= 7
+    assert 1 <= live_rtc.read(0x0028, 2) <= 12
+    assert 0 <= live_rtc.read(0x002C, 2) <= 30
+
+
+def test_dsp_share_aac_start_and_stop_handshakes() -> None:
+    dsp = ShareDspDevice()
+    dsp.write(0x0100041E, 2, 0x0006)
+    dsp.on_frame_tick()
+    assert dsp.read(0x0100041E, 2) == 0x0002
+
+    dsp.write(0x0100041E, 2, 0x000A)
+    dsp.on_frame_tick()
+    assert dsp.read(0x0100041E, 2) == 0x0000
+
+    dsp.write(0x0100041E, 2, 0x000E)
+    dsp.on_frame_tick()
+    assert dsp.read(0x0100041E, 2) == 0x0000

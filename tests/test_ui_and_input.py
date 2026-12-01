@@ -4,6 +4,8 @@ import ctypes
 from pathlib import Path
 
 from PIL import Image
+from unicorn import UC_HOOK_CODE
+from unicorn.arm_const import UC_ARM_REG_R0
 
 from mtk6235.machine import MT6235Machine
 from mtk6235.mmio.cirq import CirqDevice
@@ -146,3 +148,114 @@ def test_lcd_partial_roi_preserves_outer_pixels() -> None:
     assert px(10, 24) == (0, 0, 255)
     assert px(10, 20) == (255, 0, 0)
     assert px(13, 23) == (255, 0, 0)
+
+
+def test_lcd_w2m_writes_to_guest_ram_without_updating_display() -> None:
+    ram = ctypes.create_string_buffer(2 * 1024 * 1024)
+    cirq = CirqDevice()
+    line = cirq.line_for_code(16)
+    assert line is not None
+    cirq.write(0x0040, 4, 1 << line)
+    lcd = LcdDevice(ram_buf=ram, cirq=cirq)
+
+    # Layer 0: 2x2 distinct RGB565 pixels at 0x100000
+    src_addr = 0x00100000
+    pixels = [0xF800, 0x07E0, 0x001F, 0xFFFF]
+    src_bytes = b"".join(p.to_bytes(2, "little") for p in pixels)
+    ctypes.memmove(ctypes.addressof(ram) + src_addr, src_bytes, len(src_bytes))
+
+    w2m_addr = 0x00180000
+    lcd.write(0x0054, 4, (512 << 16) | 512)  # ROI offset (0, 0)
+    lcd.write(0x0060, 4, (2 << 16) | 2)      # ROI 2x2
+    lcd.write(0x0070, 4, 0x0200)             # Layer 0 RGB565
+    lcd.write(0x0078, 4, (512 << 16) | 512)  # Layer 0 offset (0, 0)
+    lcd.write(0x007C, 4, src_addr)
+    lcd.write(0x0080, 4, (2 << 16) | 2)
+    lcd.write(0x0048, 4, 0x0000)             # W2MCON: packed RGB565
+    lcd.write(0x004C, 4, w2m_addr)           # W2MADDR
+    lcd.write(0x0050, 4, 0x80004000)         # Layer 0 enabled + W2M=1 (bit 14), ENC=0 (bit 15)
+    lcd.write(0x0004, 4, 0x0001)             # LCD_INTEN
+    lcd.write(0x000C, 4, 0x8000)             # LCD_START
+
+    assert lcd.w2m_count == 1
+    assert lcd.frame_count == 0
+    assert bytes(lcd.framebuffer) == bytes(LCD_WIDTH * LCD_HEIGHT * 3)
+    assert cirq.raised_counts.get(16) == 1
+    assert lcd.read(0x0008, 4) == 1
+    assert bytes(ram[w2m_addr : w2m_addr + 8]) == src_bytes
+
+    # Block mode (W2MCON bit 3 = 0x0008) with MWIDTH stride = 4 pixels (8 bytes per row)
+    w2m_stride_addr = 0x00190000
+    sentinel = b"\xAA\xBB\xCC\xDD" * 4
+    ctypes.memmove(ctypes.addressof(ram) + w2m_stride_addr, sentinel, len(sentinel))
+    lcd.write(0x0040, 4, 4)                  # LCD_MWIDTH = 4 px
+    lcd.write(0x0048, 4, 0x0008)             # W2MCON: RGB565 + block_mode
+    lcd.write(0x004C, 4, w2m_stride_addr)
+    lcd.write(0x000C, 4, 0x8000)
+
+    assert lcd.w2m_count == 2
+    assert lcd.frame_count == 0
+    assert bytes(ram[w2m_stride_addr : w2m_stride_addr + 4]) == src_bytes[0:4]
+    assert bytes(ram[w2m_stride_addr + 4 : w2m_stride_addr + 8]) == b"\xAA\xBB\xCC\xDD"
+    assert bytes(ram[w2m_stride_addr + 8 : w2m_stride_addr + 12]) == src_bytes[4:8]
+
+
+def test_boot_reaches_desktop_and_opens_main_menu(tmp_path: Path) -> None:
+    machine = MT6235Machine(FW_DIR, disk_path=tmp_path / "desktop_nand.img")
+
+    delay_armed = [False]
+    screens: list[int] = []
+    delay_addr = machine.syms.get("delay_animation_play")
+    assert delay_addr is not None
+    entry_scr_addr = machine.syms.get("EntryNewScreen")
+    assert entry_scr_addr is not None
+
+    def _on_delay(_uc: object, _a: int, _s: int, _ud: object) -> None:
+        delay_armed[0] = True
+
+    def _on_screen(uc: object, _a: int, _s: int, _ud: object) -> None:
+        screens.append(uc.reg_read(UC_ARM_REG_R0))  # type: ignore[attr-defined]
+
+    machine.uc.hook_add(UC_HOOK_CODE, _on_delay, begin=delay_addr & ~1, end=delay_addr & ~1)
+    machine.uc.hook_add(UC_HOOK_CODE, _on_screen, begin=entry_scr_addr & ~1, end=entry_scr_addr & ~1)
+
+    stage = 0
+    action_step = 0
+    desktop_step: int | None = None
+
+    while machine.total_steps < 250_000_000:
+        ok, _ = machine.step_slice(50_000)
+        assert ok, f"Emulation failed: {machine.diag.fatal_error}"
+        assert "DRV_POWEROFF" not in machine.milestones_hit
+
+        if stage == 0 and delay_armed[0] and machine.lcd.frame_count >= 9:
+            assert machine.keypad.press("OK")
+            stage = 1
+            action_step = machine.total_steps
+        elif stage == 1 and machine.total_steps - action_step >= 1_500_000:
+            assert machine.keypad.release("OK")
+            stage = 2
+
+        if desktop_step is None and (
+            "EntryScrnSimErrorScreen" in machine.milestones_hit
+            or "EntryIdleScreen" in machine.milestones_hit
+        ):
+            desktop_step = machine.total_steps
+
+        if stage == 2 and desktop_step is not None and machine.total_steps >= desktop_step + 20_000_000:
+            assert machine.keypad.press("LSK")
+            stage = 3
+            action_step = machine.total_steps
+        elif stage == 3 and machine.total_steps - action_step >= 1_500_000:
+            assert machine.keypad.release("LSK")
+            stage = 4
+        elif stage == 4 and 9732 in screens and machine.total_steps >= action_step + 15_000_000:
+            break
+
+    assert machine.diag.fatal_error is None
+    assert "EntryScrnSimErrorScreen" in machine.milestones_hit or "EntryIdleScreen" in machine.milestones_hit
+    assert machine.lcd.w2m_count > 0
+    assert 9732 in screens  # Main menu (exit_main_menu screen ID)
+    fb = machine.lcd.framebuffer
+    unique_samples = {tuple(fb[i : i + 3]) for i in range(0, len(fb), 99)}
+    assert len(unique_samples) > 10

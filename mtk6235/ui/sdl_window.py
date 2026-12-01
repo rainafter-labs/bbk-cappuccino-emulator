@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 import pygame
 
@@ -56,7 +56,11 @@ PC_KEY_MAP: dict[int, str] = {
 }
 
 
-def run_sdl_loop(machine: MT6235Machine, scale: int = 2) -> int:
+def run_sdl_loop(
+    machine: MT6235Machine,
+    scale: int = 2,
+    on_step: Callable[[], None] | None = None,
+) -> int:
     """Run Unicorn slices in an interactive 240x320 scaled Pygame/SDL2 window."""
     scale = max(1, scale)
     win_w = LCD_WIDTH * scale
@@ -88,6 +92,8 @@ def run_sdl_loop(machine: MT6235Machine, scale: int = 2) -> int:
             deadline = time.monotonic() + 0.015
             while running and time.monotonic() < deadline:
                 ok, _ = machine.step_slice(50_000)
+                if on_step is not None:
+                    on_step()
                 if not ok:
                     exit_code = 1
                     running = False

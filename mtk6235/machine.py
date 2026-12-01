@@ -22,6 +22,7 @@ from .mmio.cirq import CirqDevice
 from .mmio.dsp_idma import DspIdmaDevice, ShareDspDevice
 from .mmio.keypad import KeypadDevice
 from .mmio.lcd import LcdDevice
+from .mmio.sim import SimDevice
 from .mmio.system import create_system_devices
 from .mmio.timer import GptDevice, RtcDevice, TdmaBaseDevice
 from .storage.mkdisk import build_nand_fat_image
@@ -31,7 +32,7 @@ RAM_32MB = 32 * 1024 * 1024
 SECONDARY_ROM_OFFSET = 0x0051BB44
 DEMAND_PAGING_BASE = 0xF2000000
 DEMAND_PAGING_SIZE = 32 * 1024 * 1024
-CTIRQ1_STEP_INTERVAL = 100_000
+CTIRQ1_STEP_INTERVAL = 500_000
 IRQ_VECTOR_ADDR = 0x00000018
 
 
@@ -110,6 +111,7 @@ class MT6235Machine:
         self.dsp_share = ShareDspDevice()
         self.dsp_idma = DspIdmaDevice(dsp_share=self.dsp_share)
         self.keypad = KeypadDevice(cirq=self.cirq)
+        self.sim = SimDevice(cirq=self.cirq)
         self.lcd = LcdDevice(
             ram_buf=self._ram_buf,
             sysram_buf=self._sysram_buf,
@@ -120,6 +122,7 @@ class MT6235Machine:
         self.apb_bus.register(0x81010000, 0x10000, self.cirq)
         self.apb_bus.register(0x81060000, 0x10000, self.gpt)
         self.apb_bus.register(0x81080000, 0x10000, self.keypad)
+        self.apb_bus.register(0x810A0000, 0x10000, self.sim)
         self.apb_bus.register(0x810C0000, 0x10000, self.rtc)
         self.apb_bus.register(0x82000000, 0x10000, self.tdma)
         self.apb_bus.register(0x820A0000, 0x60000, self.dsp_idma)
@@ -143,6 +146,8 @@ class MT6235Machine:
             "bmt_task_main",
             "nvram_init",
             "MMI_task",
+            "EntryIdleScreen",
+            "EntryScrnSimErrorScreen",
             "DRV_POWEROFF",
         ]
         for name in names:
@@ -216,8 +221,9 @@ class MT6235Machine:
         self._steps_since_tick += steps
         while self._steps_since_tick >= CTIRQ1_STEP_INTERVAL:
             self._steps_since_tick -= CTIRQ1_STEP_INTERVAL
-            # ~4.615ms GSM TDMA frame tick: DSP watchdog ack + 32kHz tick + CTIRQ1 + GPT tick
+            # ~4.615ms GSM TDMA frame tick: DSP watchdog ack + SIM + 32kHz tick + CTIRQ1 + GPT tick
             self.dsp_share.on_frame_tick()
+            self.sim.on_frame_tick()
             self.tdma.tick_32k(150)
             self.cirq.raise_code(1)
             self.gpt.tick(ticks=5)

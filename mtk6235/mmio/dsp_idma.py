@@ -89,5 +89,5 @@ class ShareDspDevice:
         aac_ctrl = self._read_u16(0x0100041E)
         if aac_ctrl == 0x0006:  # ASP AAC START -> RUNNING
             self._write_u16(0x0100041E, 0x0002)
-        elif aac_ctrl == 0x000E:  # ASP AAC STOP -> IDLE
+        elif aac_ctrl in (0x000A, 0x000E):  # ASP AAC END (0x000A) / STOP (0x000E) -> IDLE
             self._write_u16(0x0100041E, 0x0000)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from .system import RegBankDevice
@@ -52,21 +53,31 @@ class TdmaBaseDevice(RegBankDevice):
 class RtcDevice(RegBankDevice):
     """MT6235B RTC at 0x810c0000."""
 
-    def __init__(self) -> None:
+    def __init__(self, initial_time: datetime | None = None) -> None:
+        dt = initial_time or datetime.now()
+        yea = max(0, min(30, dt.year - 2000))
+        dow = ((dt.weekday() + 1) % 7) + 1
         super().__init__(
             "RTC",
             defaults={
                 0x0000: 0x0000,  # RTC_BBPU
                 0x0004: 0x0000,  # RTC_IRQ_STA
-                0x0014: 0x0000,  # RTC_TC_SEC
-                0x0018: 0x0000,  # RTC_TC_MIN
-                0x001C: 0x0012,  # RTC_TC_HOU
-                0x0020: 0x0001,  # RTC_TC_DOM
-                0x0024: 0x0001,  # RTC_TC_DOW
-                0x0028: 0x0006,  # RTC_TC_MTH
-                0x002C: 0x000C,  # RTC_TC_YEA (2012)
-                0x0050: 0x1234,  # RTC_SPAR0 (not first power-on magic)
-                0x0054: 0x0000,
+                0x0014: dt.second,  # RTC_TC_SEC
+                0x0018: dt.minute,  # RTC_TC_MIN
+                0x001C: dt.hour,  # RTC_TC_HOU
+                0x0020: dt.day,  # RTC_TC_DOM
+                0x0024: dow,  # RTC_TC_DOW (1..7)
+                0x0028: dt.month,  # RTC_TC_MTH
+                0x002C: yea,  # RTC_TC_YEA (2000..2030)
+                0x0030: 0,  # RTC_AL_SEC
+                0x0034: 0,  # RTC_AL_MIN
+                0x0038: 0,  # RTC_AL_HOU
+                0x003C: 1,  # RTC_AL_DOM
+                0x0040: 1,  # RTC_AL_DOW
+                0x0044: 1,  # RTC_AL_MTH
+                0x0048: yea,  # RTC_AL_YEA
+                0x0050: 0xA357,  # RTC_POWERKEY1
+                0x0054: 0x67D2,  # RTC_POWERKEY2
                 0x006C: 0x0000,
             },
         )
