@@ -1,0 +1,85 @@
+from __future__ import annotations
+
+import ctypes
+import struct
+from pathlib import Path
+
+import pytest
+from unicorn import UC_ARCH_ARM, UC_MODE_ARM, UC_PROT_ALL, Uc
+from unicorn.arm_const import UC_ARM_REG_CPSR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_CPU_ARM_926
+
+from mtk6235.hle.hooks import HookManager
+from mtk6235.machine import MT6235Machine
+from mtk6235.mmio.system import SejDevice
+from mtk6235.symbols import SymbolTable
+
+
+FW_DIR = Path(__file__).resolve().parent.parent / "firmware"
+
+
+def test_symbol_table_loads_and_resolves() -> None:
+    syms = SymbolTable.from_file(FW_DIR / "i518B_C_4.08.sym")
+    assert len(syms) > 70_000
+    assert syms.require("INT_Initialize") == 0x000000A8
+    assert syms.require("Application_Initialize") == 0x0002B48C
+    assert syms.require("MMI_task") == 0x000F40A0
+    assert "INT_Initialize" in syms.format_addr(0x000000AC)
+
+
+def test_hook_manager_arm_and_thumb_interworking() -> None:
+    uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+    uc.ctl_set_cpu_model(UC_CPU_ARM_926)
+    buf = ctypes.create_string_buffer(0x10000)
+    uc.mem_map_ptr(0x00000000, 0x10000, UC_PROT_ALL, ctypes.addressof(buf))
+
+    # ARM caller at 0x0000: MOV R0, #5; BL 0x0100; MOV R1, #99; B .
+    uc.mem_write(0x0000, struct.pack("<IIII", 0xE3A00005, 0xEB00003D, 0xE3A01063, 0xEAFFFFFE))
+    # Thumb caller at 0x0200: MOVS R2, #3; LSLS R2, #8; BLX R2 (0x300); MOVS R1, #77; B .
+    uc.mem_write(0x0200, struct.pack("<HHHHH", 0x2203, 0x0212, 0x4790, 0x214D, 0xE7FE))
+    # Poison bodies at 0x0100 and 0x0300 that would overwrite R0 with 0x77 if executed
+    uc.mem_write(0x0100, struct.pack("<II", 0xE3A00077, 0xE12FFF1E))
+    uc.mem_write(0x0300, struct.pack("<II", 0xE3A00077, 0xE12FFF1E))
+
+    hooks = HookManager(uc)
+    hooks.stub_return("arm_stub", 0x0100, retval=0x1234)
+    hooks.stub_return("thumb_stub", 0x0300, retval=0x5678)
+
+    def run_to(start: int, stop: int) -> None:
+        pc = start
+        for _ in range(5):
+            hooks.pending_resume_pc = None
+            uc.emu_start(pc, stop, count=20)
+            if hooks.pending_resume_pc is None:
+                break
+            pc = hooks.pending_resume_pc
+
+    run_to(0x0000, 0x000C)
+    assert uc.reg_read(UC_ARM_REG_R0) == 0x1234
+    assert uc.reg_read(UC_ARM_REG_R1) == 99
+    assert (uc.reg_read(UC_ARM_REG_CPSR) & 0x20) == 0
+
+    uc.reg_write(UC_ARM_REG_R0, 0)
+    uc.reg_write(UC_ARM_REG_R1, 0)
+    run_to(0x0201, 0x0208)
+    assert uc.reg_read(UC_ARM_REG_R0) == 0x5678
+    assert uc.reg_read(UC_ARM_REG_R1) == 77
+    assert uc.reg_read(UC_ARM_REG_PC) == 0x0208
+    assert (uc.reg_read(UC_ARM_REG_CPSR) & 0x20) == 0x20
+
+
+def test_machine_dual_alias_and_dp0_loaded() -> None:
+    m = MT6235Machine(FW_DIR)
+    # Dual-alias test on unused RAM offset in upper 32MB
+    m.uc.mem_write(0x01E00000, b"\xDE\xAD\xBE\xEF")
+    assert bytes(m.uc.mem_read(0xF1E00000, 4)) == b"\xDE\xAD\xBE\xEF"
+    # ROM vector and DEMAND_PAGING_ROM0 loaded
+    assert bytes(m.uc.mem_read(0x00000000, 4)) == b"\x18\xF0\x9F\xE5"
+    assert bytes(m.uc.mem_read(0xF2000000, 4)) == b"\x00\xC0\x9F\xE5"
+
+
+def test_sej_encrypt_decrypt_passthrough() -> None:
+    sej = SejDevice()
+    sample = 0xA55A1234
+    sej.write(0x00C4, 4, sample)
+    assert sej.read(0x00CC, 4) == sample
+    assert sej.read(0x00D0, 4) == sample

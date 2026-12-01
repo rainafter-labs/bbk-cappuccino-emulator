@@ -1,0 +1,300 @@
+from __future__ import annotations
+
+import ctypes
+from pathlib import Path
+from typing import Callable
+
+from unicorn import UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_ARM, UC_PROT_ALL, Uc, UcError
+from unicorn.arm_const import (
+    UC_ARM_REG_CPSR,
+    UC_ARM_REG_LR,
+    UC_ARM_REG_PC,
+    UC_ARM_REG_SPSR,
+    UC_CPU_ARM_926,
+)
+
+from .diagnostics import Diagnostics, format_regs
+from .hle.boot_mmu import install_boot_mmu_hooks
+from .hle.hooks import HookManager
+from .hle.storage_fdm5 import VirtualNandDisk, install_fdm5_hooks
+from .mmio.bus import MmioBus
+from .mmio.cirq import CirqDevice
+from .mmio.dsp_idma import DspIdmaDevice, ShareDspDevice
+from .mmio.keypad import KeypadDevice
+from .mmio.lcd import LcdDevice
+from .mmio.system import create_system_devices
+from .mmio.timer import GptDevice, RtcDevice, TdmaBaseDevice
+from .storage.mkdisk import build_nand_fat_image
+from .symbols import SymbolTable
+
+RAM_32MB = 32 * 1024 * 1024
+SECONDARY_ROM_OFFSET = 0x0051BB44
+DEMAND_PAGING_BASE = 0xF2000000
+DEMAND_PAGING_SIZE = 32 * 1024 * 1024
+CTIRQ1_STEP_INTERVAL = 100_000
+IRQ_VECTOR_ADDR = 0x00000018
+
+
+class MT6235Machine:
+    """Unicorn ARM926EJ-S machine model for BBK i518B (MT6235B / MAUI)."""
+
+    def __init__(
+        self,
+        firmware_dir: str | Path,
+        *,
+        disk_path: str | Path | None = None,
+        trace_mmio: bool = False,
+        dump_fb: str | Path | None = None,
+        on_frame: Callable[[bytes], None] | None = None,
+    ) -> None:
+        self.firmware_dir = Path(firmware_dir)
+        self._dump_fb = dump_fb
+        self._on_frame = on_frame
+        self.syms = SymbolTable.from_file(self.firmware_dir / "i518B_C_4.08.sym")
+
+        if disk_path is None:
+            disk_path = self.firmware_dir.parent / "nand_fat.img"
+        disk_path = Path(disk_path)
+        if not disk_path.exists():
+            rar = self.firmware_dir / "i518B_C_4.08.rar"
+            build_nand_fat_image(disk_path, rar_path=rar if rar.exists() else None)
+        self.disk = VirtualNandDisk(disk_path)
+
+        self.uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+        self.uc.ctl_set_cpu_model(UC_CPU_ARM_926)
+
+        # Keep ctypes buffers alive on self for the entire lifetime of Uc.
+        self._ram_buf = ctypes.create_string_buffer(RAM_32MB)
+        self._dp0_buf = ctypes.create_string_buffer(DEMAND_PAGING_SIZE)
+        self._sysram_buf = ctypes.create_string_buffer(64 * 1024)
+        self._itcm_buf = ctypes.create_string_buffer(64 * 1024)
+        self._dtcm_buf = ctypes.create_string_buffer(128 * 1024)
+
+        self._map_memory()
+        self._load_firmware()
+
+        self.hooks = HookManager(self.uc)
+        self.diag = Diagnostics(self.uc, self.syms, self.hooks)
+        self.diag.install()
+
+        self.apb_bus = MmioBus(0x80000000, 0x06000000, trace=trace_mmio)
+        self.lcd_bus = MmioBus(0x90000000, 0x00010000, trace=trace_mmio)
+        self.share_bus = MmioBus(0xA0000000, 0x02000000, trace=trace_mmio)
+        self._dsp_idma_hi = ctypes.create_string_buffer(0x02000000)
+        self.uc.mem_map_ptr(0xA2000000, 0x02000000, UC_PROT_ALL, ctypes.addressof(self._dsp_idma_hi))
+        self._register_devices()
+        self.apb_bus.attach(self.uc)
+        self.lcd_bus.attach(self.uc)
+        self.share_bus.attach(self.uc)
+
+        self.cp15 = install_boot_mmu_hooks(self.hooks, self.syms)
+        install_fdm5_hooks(self.hooks, self.syms, self.disk)
+        self.milestones_hit: list[str] = []
+        self._install_milestones()
+
+        self.pc = 0x00000000
+        self.total_steps = 0
+        self.irq_injected_count = 0
+        self._steps_since_tick = 0
+        self._rtos_started = False
+        self._skip_next_idle_stop = False
+        self._install_idle_hook()
+
+    def _register_devices(self) -> None:
+        for base, size, dev in create_system_devices():
+            self.apb_bus.register(base, size, dev)
+        self.cirq = CirqDevice()
+        self.rtc = RtcDevice()
+        self.gpt = GptDevice(cirq=self.cirq)
+        self.tdma = TdmaBaseDevice()
+        self.dsp_share = ShareDspDevice()
+        self.dsp_idma = DspIdmaDevice(dsp_share=self.dsp_share)
+        self.keypad = KeypadDevice(cirq=self.cirq)
+        self.lcd = LcdDevice(
+            ram_buf=self._ram_buf,
+            sysram_buf=self._sysram_buf,
+            cirq=self.cirq,
+            dump_dir=self._dump_fb,
+            on_frame=self._on_frame,
+        )
+        self.apb_bus.register(0x81010000, 0x10000, self.cirq)
+        self.apb_bus.register(0x81060000, 0x10000, self.gpt)
+        self.apb_bus.register(0x81080000, 0x10000, self.keypad)
+        self.apb_bus.register(0x810C0000, 0x10000, self.rtc)
+        self.apb_bus.register(0x82000000, 0x10000, self.tdma)
+        self.apb_bus.register(0x820A0000, 0x60000, self.dsp_idma)
+        self.lcd_bus.register(0x90000000, 0x10000, self.lcd)
+        self.share_bus.register(0xA0000000, 0x02000000, self.dsp_share)
+
+    def _install_milestones(self) -> None:
+        names = [
+            "INT_Initialize",
+            "INT_InitRegions",
+            "INC_Initialize",
+            "Application_Initialize",
+            "Drv_Init_Phase1",
+            "PW_PowerInit",
+            "NFB_InitThirdROM",
+            "NFB_LoadingSecondaryMAUI",
+            "Drv_Init_Phase2",
+            "mainp",
+            "TCT_Schedule",
+            "L1D_WIN_Init",
+            "bmt_task_main",
+            "nvram_init",
+            "MMI_task",
+            "DRV_POWEROFF",
+        ]
+        for name in names:
+            addr = self.syms.get(name)
+            if addr is None:
+                continue
+            clean = addr & ~1
+            seen = [0]
+
+            def _on_hit(uc: Uc, a: int, s: int, ud: object, nm: str = name, cnt: list[int] = seen) -> None:
+                cnt[0] += 1
+                if cnt[0] <= 2:
+                    self.milestones_hit.append(nm)
+                    print(f"[MILESTONE] {nm} @ 0x{a:08x} (hit #{cnt[0]})")
+
+            self.uc.hook_add(UC_HOOK_CODE, _on_hit, begin=clean, end=clean)
+
+    def _map_memory(self) -> None:
+        ram_ptr = ctypes.addressof(self._ram_buf)
+        # Dual-alias 32MB LPSDRAM: PA (0x00000000) and Cached VA (0xF0000000) share backing RAM
+        self.uc.mem_map_ptr(0x00000000, RAM_32MB, UC_PROT_ALL, ram_ptr)
+        self.uc.mem_map_ptr(0xF0000000, RAM_32MB, UC_PROT_ALL, ram_ptr)
+
+        # DEMAND_PAGING_ROM0 pre-mapped at 0xF2000000 (eliminates NAND swap-in overhead)
+        self.uc.mem_map_ptr(DEMAND_PAGING_BASE, DEMAND_PAGING_SIZE, UC_PROT_ALL, ctypes.addressof(self._dp0_buf))
+
+        # On-chip SRAM / TCM (SysRAM dual-aliased at PA 0x40000000 and cached VA 0xF8000000)
+        sysram_ptr = ctypes.addressof(self._sysram_buf)
+        self.uc.mem_map_ptr(0x40000000, 64 * 1024, UC_PROT_ALL, sysram_ptr)
+        self.uc.mem_map_ptr(0xF8000000, 64 * 1024, UC_PROT_ALL, sysram_ptr)
+        self.uc.mem_map_ptr(0x50000000, 64 * 1024, UC_PROT_ALL, ctypes.addressof(self._itcm_buf))
+        self.uc.mem_map_ptr(0x50100000, 128 * 1024, UC_PROT_ALL, ctypes.addressof(self._dtcm_buf))
+
+    def _load_firmware(self) -> None:
+        rom_bytes = (self.firmware_dir / "ROM").read_bytes()
+        sec_bytes = (self.firmware_dir / "SECONDARY_ROM").read_bytes()
+        dp0_bytes = (self.firmware_dir / "DEMAND_PAGING_ROM0").read_bytes()
+
+        ctypes.memmove(ctypes.addressof(self._ram_buf), rom_bytes, len(rom_bytes))
+        ctypes.memmove(ctypes.addressof(self._ram_buf) + SECONDARY_ROM_OFFSET, sec_bytes, len(sec_bytes))
+        ctypes.memmove(ctypes.addressof(self._dp0_buf), dp0_bytes, len(dp0_bytes))
+
+    def _install_idle_hook(self) -> None:
+        # IdleTask (0x50000ef0) disables IRQ at +0x1a (0x50000f0a) and restores right before branching
+        # back there; stopping once at 0x50000f0a advances virtual time immediately instead of spinning.
+        idle_addr = self.syms.get("IdleTask")
+        if idle_addr is None:
+            return
+        yield_pc = (idle_addr & ~1) + 0x1A
+
+        def _on_idle_loop(uc: Uc, addr: int, size: int, ud: object) -> None:
+            if not self._rtos_started:
+                return
+            if self._skip_next_idle_stop:
+                self._skip_next_idle_stop = False
+                return
+            if (uc.reg_read(UC_ARM_REG_CPSR) & 0x80) != 0:
+                return
+            self._skip_next_idle_stop = True
+            if not self.cirq.has_pending_irq():
+                self._advance_timers(CTIRQ1_STEP_INTERVAL)
+            uc.emu_stop()
+
+        self.uc.hook_add(UC_HOOK_CODE, _on_idle_loop, begin=yield_pc, end=yield_pc)
+
+    def _advance_timers(self, steps: int) -> None:
+        if not self._rtos_started and "TCT_Schedule" in self.milestones_hit:
+            self._rtos_started = True
+        if not self._rtos_started:
+            return
+        self._steps_since_tick += steps
+        while self._steps_since_tick >= CTIRQ1_STEP_INTERVAL:
+            self._steps_since_tick -= CTIRQ1_STEP_INTERVAL
+            # ~4.615ms GSM TDMA frame tick: DSP watchdog ack + 32kHz tick + CTIRQ1 + GPT tick
+            self.dsp_share.on_frame_tick()
+            self.tdma.tick_32k(150)
+            self.cirq.raise_code(1)
+            self.gpt.tick(ticks=5)
+
+    def _is_idle_pc(self, pc: int) -> bool:
+        clean = pc & ~1
+        return (0x50000690 <= clean <= 0x500006B0) or (0x50000EF0 <= clean <= 0x50000FA0)
+
+    def _maybe_inject_irq(self) -> bool:
+        if not self.cirq.has_pending_irq():
+            return False
+        raw_cpsr = self.uc.reg_read(UC_ARM_REG_CPSR)
+        if raw_cpsr & 0x80:  # CPSR.I set -> IRQs disabled
+            return False
+        # Sync CPSR.T with self.pc bit 0 (needed if returning from an HLE hook across ARM/Thumb)
+        old_cpsr = (raw_cpsr & ~0x20) | (0x20 if (self.pc & 1) else 0)
+        old_pc = self.pc & ~1
+        self.uc.reg_write(UC_ARM_REG_CPSR, (old_cpsr & ~0x3F) | 0x92)
+        self.uc.reg_write(UC_ARM_REG_SPSR, old_cpsr)
+        self.uc.reg_write(UC_ARM_REG_LR, old_pc + 4)
+        self.pc = IRQ_VECTOR_ADDR
+        self.irq_injected_count += 1
+        return True
+
+    def step_slice(self, count: int = 50_000) -> tuple[bool, int]:
+        """Execute up to `count` instructions; return (ok, estimated_steps_used)."""
+        if self._rtos_started:
+            self._maybe_inject_irq()
+        self.hooks.pending_resume_pc = None
+        start_pc = self.pc
+        try:
+            self.uc.emu_start(start_pc, 0xFFFFFFFE, count=count)
+        except UcError as exc:
+            used = 64 if self.hooks.pending_resume_pc is not None else count
+            self.total_steps += used
+            if self.diag.fatal_error is None:
+                self.diag.fatal_error = f"UcError at PC=0x{self.pc:08x}: {exc}"
+            return False, used
+        used = 64 if self.hooks.pending_resume_pc is not None else count
+        self.total_steps += used
+
+        if self.diag.fatal_error is not None:
+            return False, used
+
+        if self.hooks.pending_resume_pc is not None:
+            self.pc = self.hooks.pending_resume_pc
+        else:
+            raw_pc = self.uc.reg_read(UC_ARM_REG_PC) & ~1
+            thumb = bool(self.uc.reg_read(UC_ARM_REG_CPSR) & 0x20)
+            self.pc = raw_pc | (1 if thumb else 0)
+
+        self._advance_timers(used)
+
+        # Idle-loop acceleration: immediately fast-forward virtual clock to next frame tick
+        if (
+            self._rtos_started
+            and self.hooks.pending_resume_pc is None
+            and not self.cirq.has_pending_irq()
+            and self._is_idle_pc(self.pc)
+            and (self.uc.reg_read(UC_ARM_REG_CPSR) & 0x80) == 0
+        ):
+            self._advance_timers(CTIRQ1_STEP_INTERVAL)
+
+        return True, used
+
+    def run(self, max_steps: int = 1_000_000, slice_size: int = 50_000) -> None:
+        steps_done = 0
+        hook_exits = 0
+        max_hook_exits = max_steps
+        while steps_done < max_steps and hook_exits < max_hook_exits:
+            chunk = min(slice_size, max_steps - steps_done)
+            ok, used = self.step_slice(chunk)
+            steps_done += used
+            if self.hooks.pending_resume_pc is not None:
+                hook_exits += 1
+            if not ok:
+                break
+
+    def status_summary(self) -> str:
+        return format_regs(self.uc, self.syms)

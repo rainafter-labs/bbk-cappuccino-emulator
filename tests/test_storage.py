@@ -1,0 +1,102 @@
+from __future__ import annotations
+
+import struct
+from pathlib import Path
+
+from mtk6235.hle.storage_fdm5 import SECTOR_SIZE, VirtualNandDisk
+from mtk6235.storage.mkdisk import build_nand_fat_image
+
+FW_DIR = Path(__file__).resolve().parent.parent / "firmware"
+
+
+def _parse_fat_entries(raw: bytes) -> dict[str, tuple[int, int, int]]:
+    """Return {name: (attr, first_cluster, size)} for non-deleted FAT directory entries."""
+    entries: dict[str, tuple[int, int, int]] = {}
+    lfn_parts: list[tuple[int, bytes]] = []
+    for off in range(0, len(raw), 32):
+        ent = raw[off : off + 32]
+        if len(ent) < 32 or ent[0] == 0x00:
+            break
+        if ent[0] == 0xE5:
+            lfn_parts.clear()
+            continue
+        attr = ent[11]
+        if attr == 0x0F:
+            seq = ent[0] & 0x1F
+            part = ent[1:11] + ent[14:26] + ent[28:32]
+            lfn_parts.append((seq, part))
+            continue
+        if attr & 0x08:  # volume label
+            lfn_parts.clear()
+            continue
+        sfn_stem = ent[0:8].decode("ascii", errors="ignore").rstrip()
+        sfn_ext = ent[8:11].decode("ascii", errors="ignore").rstrip()
+        sfn = f"{sfn_stem}.{sfn_ext}" if sfn_ext else sfn_stem
+        first_cluster, size = struct.unpack_from("<HI", ent, 26)
+        if lfn_parts:
+            ordered = b"".join(p for _, p in sorted(lfn_parts, key=lambda x: x[0]))
+            u16 = ordered.split(b"\x00\x00", 1)[0]
+            if len(u16) % 2:
+                u16 += b"\x00"
+            name = u16.decode("utf-16le", errors="ignore")
+            lfn_parts.clear()
+        else:
+            name = sfn
+        entries[name] = (attr, first_cluster, size)
+    return entries
+
+
+def test_build_nand_fat_image_and_virtual_disk(tmp_path: Path) -> None:
+    img_path = tmp_path / "test_nand.img"
+    rar_path = FW_DIR / "i518B_C_4.08.rar"
+    total_sectors = build_nand_fat_image(img_path, rar_path=rar_path)
+    assert total_sectors == 65536 + 65536
+
+    disk = VirtualNandDisk(img_path)
+    assert disk.total_sectors == total_sectors
+
+    # Check MBR partition entries
+    mbr = disk.read_sectors(0, 1)
+    assert mbr is not None and mbr[510:512] == b"\x55\xAA"
+    p1_type, p1_lba, p1_secs = mbr[0x1BE + 4], *struct.unpack_from("<II", mbr, 0x1BE + 8)
+    p2_type, p2_lba, p2_secs = mbr[0x1CE + 4], *struct.unpack_from("<II", mbr, 0x1CE + 8)
+    assert p1_type == 0x04 and p1_lba == 63 and p1_secs == 65473
+    assert p2_type == 0x06 and p2_lba == 65536 and p2_secs == 65536
+
+    # Check Partition 1 & Partition 2 BPB + root directory contents
+    for part_lba in (p1_lba, p2_lba):
+        bpb = disk.read_sectors(part_lba, 1)
+        assert bpb is not None
+        assert bpb[54:62] == b"FAT16   "
+        bps, spc, rsv, nfats, root_ents, _, _, fat_secs = struct.unpack_from("<HBHBHHBH", bpb, 11)
+        assert bps == SECTOR_SIZE and spc == 4
+        root_lba = part_lba + rsv + nfats * fat_secs
+        root_secs = (root_ents * 32 + SECTOR_SIZE - 1) // SECTOR_SIZE
+        root_raw = disk.read_sectors(root_lba, root_secs)
+        assert root_raw is not None
+        entries = _parse_fat_entries(root_raw)
+        assert {"@Java", "@hwp", "POWERONOFF.mp4", "Resource.irf"}.issubset(entries.keys())
+
+        # Follow @Java subdirectory cluster chain and verify ENCRKEY + jars exist inside
+        java_attr, java_cluster, _ = entries["@Java"]
+        assert java_attr & 0x10
+        fat1_raw = disk.read_sectors(part_lba + rsv, fat_secs)
+        assert fat1_raw is not None
+        fat16 = struct.unpack(f"<{len(fat1_raw) // 2}H", fat1_raw)
+        data_lba = root_lba + root_secs
+        java_buf = bytearray()
+        cur = java_cluster
+        while 2 <= cur < 0xFFF8:
+            sec = disk.read_sectors(data_lba + (cur - 2) * spc, spc)
+            assert sec is not None
+            java_buf.extend(sec)
+            cur = fat16[cur]
+        java_entries = _parse_fat_entries(bytes(java_buf))
+        assert {".", "..", "ENCRKEY", "0.jar"}.issubset(java_entries.keys())
+
+    # Check VirtualNandDisk write/read round-trip on an unused sector
+    scratch_sector = 10
+    payload = b"BBKI518B" * 64
+    assert disk.write_sectors(scratch_sector, 1, payload)
+    assert disk.read_sectors(scratch_sector, 1) == payload
+    assert disk.read_sectors(total_sectors, 1) is None

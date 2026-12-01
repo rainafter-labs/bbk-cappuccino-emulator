@@ -1,0 +1,88 @@
+from __future__ import annotations
+
+
+class DspIdmaDevice:
+    """RAM-backed DSP IDMA / DPRAM window (0x820a0000 - 0x820fffff)."""
+
+    def __init__(self, size: int = 0x60000, dsp_share: ShareDspDevice | None = None) -> None:
+        self.name = "DSP_IDMA"
+        self.mem = bytearray(size)
+        self._dsp_share = dsp_share
+
+    def read(self, offset: int, size: int) -> int:
+        if offset + size > len(self.mem):
+            return 0
+        return int.from_bytes(self.mem[offset : offset + size], "little")
+
+    def write(self, offset: int, size: int, value: int) -> None:
+        if offset + size > len(self.mem):
+            return
+        self.mem[offset : offset + size] = (value & ((1 << (size * 8)) - 1)).to_bytes(size, "little")
+        # Writing 0x820C0008 (offset 0x20008) triggers DSP dynamic download -> DSP replies 0x8888 at 0xA100000E
+        if offset == 0x20008 and self._dsp_share is not None:
+            self._dsp_share._write_u16(0x0100000E, 0x8888)
+
+
+class ShareDspDevice:
+    """MT6235B DSP shared DPRAM / handshake region (0xA0000000 - 0xA1FFFFFF)."""
+
+    PAGE_SIZE = 0x10000
+
+    def __init__(self) -> None:
+        self.name = "DSP_SHARE"
+        self._pages: dict[int, bytearray] = {}
+        self._zero_polls = 0
+        self._write_u16(0x0000, 0x5555)
+
+    def _page(self, page_idx: int) -> bytearray:
+        buf = self._pages.get(page_idx)
+        if buf is None:
+            buf = bytearray(self.PAGE_SIZE)
+            self._pages[page_idx] = buf
+        return buf
+
+    def _read_u16(self, offset: int) -> int:
+        p = self._pages.get(offset >> 16)
+        if p is None:
+            return 0
+        off = offset & 0xFFFF
+        return int.from_bytes(p[off : off + 2], "little")
+
+    def _write_u16(self, offset: int, val: int) -> None:
+        p = self._page(offset >> 16)
+        off = offset & 0xFFFF
+        p[off : off + 2] = (val & 0xFFFF).to_bytes(2, "little")
+
+    def read(self, offset: int, size: int) -> int:
+        if offset == 0 and self._read_u16(0) == 0:
+            self._zero_polls += 1
+            if self._zero_polls >= 2:
+                self._write_u16(0, 0x5555)
+                self._zero_polls = 0
+        p = self._pages.get(offset >> 16)
+        if p is None:
+            return 0
+        off = offset & 0xFFFF
+        if off + size <= self.PAGE_SIZE:
+            return int.from_bytes(p[off : off + size], "little")
+        return 0
+
+    def write(self, offset: int, size: int, value: int) -> None:
+        raw = (value & ((1 << (size * 8)) - 1)).to_bytes(size, "little")
+        for i, b in enumerate(raw):
+            pos = offset + i
+            self._page(pos >> 16)[pos & 0xFFFF] = b
+        if offset == 0 and (value & 0xFFFF) == 0:
+            self._zero_polls = 0
+        elif offset in (0x0002, 0x01000002) and (value & 0xFFFF) == 0x6666:
+            # Answer L1D_DSP_Init configuration handshake immediately
+            self._write_u16(0, 0x5555)
+            self._zero_polls = 0
+        elif offset == 0x008A and (value & 0xFFFF) != 0:
+            # Clear DSP patch-block mailbox (0x1111 -> 0) as soon as patch transfer is triggered
+            self._write_u16(0x008A, 0)
+
+    def on_frame_tick(self) -> None:
+        """Called per 4.615ms TDMA frame to acknowledge DSP watchdog at 0xA0000232."""
+        if self._read_u16(0x0232) != 0:
+            self._write_u16(0x0232, 0)

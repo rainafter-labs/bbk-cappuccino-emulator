@@ -1,0 +1,24 @@
+[project]
+name = "qemu"
+version = "0.1.0"
+description = "Unicorn ARM926 emulator for BBK i518B (MT6235B / MAUI)"
+authors = [
+    { name = "IceTeacher", email = "Ice.Teacher@Outlook.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "pillow>=13.0.0",
+    "pygame-ce>=2.5.8",
+    "pytest>=9.2.0",
+    "unicorn>=2.1.4",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[project.scripts]
+qemu = "qemu:main"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
