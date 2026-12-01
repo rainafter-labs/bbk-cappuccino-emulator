@@ -8,6 +8,9 @@ from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_R0
 from ..symbols import SymbolTable
 from .hooks import HookManager
 
+_TA8560_CLEAR_LOOP_ADDR = 0x000EFDFA  # LCD_Init_sumsung_TA8560 + 0x1CCE
+_TA8560_CLEAR_LOOP_ORIG = b"\x4b\x20\x80\x02"  # movs r0, #75; lsls r0, r0, #10 (76,800px)
+
 
 class CP15State:
     """Tracks virtual ARM926EJ-S CP15 registers so firmware queries stay consistent."""
@@ -29,9 +32,14 @@ def install_boot_mmu_hooks(hooks: HookManager, syms: SymbolTable) -> CP15State:
     state = CP15State()
 
     def hook_opt(name: str, cb, *, ret_lr: bool = True) -> None:
-        addr = syms.get(name)
-        if addr is not None:
-            hooks.register(name, addr, cb, return_to_lr=ret_lr)
+        sym = syms.get_symbol(name)
+        if sym is not None:
+            hooks.register(name, sym.addr, cb, return_to_lr=ret_lr, thumb=(sym.kind == "T"))
+
+    def patch_opt(name: str, retval: int | None = None) -> None:
+        sym = syms.get_symbol(name)
+        if sym is not None:
+            hooks.patch_return(name, sym.addr, retval=retval, thumb=(sym.kind == "T"))
 
     # CP15 read helpers
     hook_opt("cp15_read_cache_type", lambda uc, _a: state.cache_type)
@@ -60,8 +68,7 @@ def install_boot_mmu_hooks(hooks: HookManager, syms: SymbolTable) -> CP15State:
         return None
 
     def _write_dacr(uc: Uc, _a: int) -> int | None:
-        r0, *_ = hooks.read_args4(uc)
-        r1 = hooks.read_args4(uc)[1]
+        r0, r1, *_ = hooks.read_args4(uc)
         shift = (r0 & 0xF) * 2
         state.dacr = (state.dacr & ~(3 << shift)) | ((r1 & 3) << shift)
         return None
@@ -90,10 +97,10 @@ def install_boot_mmu_hooks(hooks: HookManager, syms: SymbolTable) -> CP15State:
     hook_opt("cp15_is_icache_enabled", lambda uc, _a: 1 if (state.c1_ctrl & (1 << 12)) else 0)
     hook_opt("cp15_is_dcache_enabled", lambda uc, _a: 1 if (state.c1_ctrl & (1 << 2)) else 0)
 
-    # All remaining cp15_* maintenance / protection calls become safe no-ops
+    # All remaining cp15_* maintenance / protection calls become native BX LR no-ops
     for sym in syms.find_prefix("cp15_"):
-        if (sym.addr & ~1) not in hooks._hooks:  # noqa: SLF001
-            hooks.stub_return(sym.name, sym.addr, retval=None)
+        if not hooks.is_handled(sym.addr):
+            hooks.patch_return(sym.name, sym.addr, retval=None, thumb=(sym.kind == "T"))
 
     # MMU / Cache high-level setup bypassed (memory is pre-mapped flat + dual-aliased),
     # while tail-calling native custom_mk_ram_info so DTCM scatter bounds (e.g.
@@ -111,7 +118,7 @@ def install_boot_mmu_hooks(hooks: HookManager, syms: SymbolTable) -> CP15State:
 
     hook_opt("MMU_Init", _mmu_init_populate_ram_info, ret_lr=False)
     hook_opt("MMU_InitSecondaryMAUI", _mmu_init_populate_ram_info, ret_lr=False)
-    hook_opt("dynamic_switch_mmu_permission_cb", lambda uc, _a: 0)
+    patch_opt("dynamic_switch_mmu_permission_cb", retval=0)
 
     def _dyn_switch_cacheable(uc: Uc, _a: int) -> int:
         ptr, _length, switch_to, _ = hooks.read_args4(uc)
@@ -129,21 +136,27 @@ def install_boot_mmu_hooks(hooks: HookManager, syms: SymbolTable) -> CP15State:
     # Secondary ROM is already pre-loaded at 0x0051bb44; skip only the NAND page reader
     # inside NFB_LoadingSecondaryMAUI (0x00105abc) so SYS_InitRegions (0x0001da80) and
     # NFB_SecondaryImageLoaded = 1 still execute natively.
-    hooks.stub_return("NFB_LoadSecondaryImageFromNand", 0x00105ABC, retval=0)
-    hook_opt("NFB_InitThirdROM", lambda uc, _a: 0)
-    hook_opt("demp_CheckGoodBlock", lambda uc, _a: 0)
+    hooks.patch_return("NFB_LoadSecondaryImageFromNand", 0x00105ABC, retval=0, thumb=True)
+    patch_opt("NFB_InitThirdROM", retval=0)
+    patch_opt("demp_CheckGoodBlock", retval=0)
 
     # Skip pure CPU busy-wait delay loops so boot doesn't burn millions of instructions
-    hook_opt("LCD_Delay", lambda uc, _a: None)
-    hook_opt("stdDelayInMS", lambda uc, _a: None)
-    hooks.stub_return("LCD_Delay_1", 0x000D83C0, retval=None)
-    hooks.stub_return("LCD_Delay_2", 0x000D83D0, retval=None)
+    patch_opt("LCD_Delay", retval=None)
+    patch_opt("stdDelayInMS", retval=None)
+    hooks.patch_return("LCD_Delay_1", 0x000D83C0, retval=None, thumb=True)
+    hooks.patch_return("LCD_Delay_2", 0x000D83D0, retval=None, thumb=True)
+
+    # Short-circuit the 76,800-pixel parallel bus glass clear in LCD_Init_sumsung_TA8560
+    # (~2.5M LCD MMIO accesses + ~153k LCD_Delay calls during cold boot) while running 1 iteration.
+    if bytes(hooks.uc.mem_read(_TA8560_CLEAR_LOOP_ADDR, 4)) == _TA8560_CLEAR_LOOP_ORIG:
+        hooks.uc.mem_write(_TA8560_CLEAR_LOOP_ADDR, b"\x00\x20")  # movs r0, #0
+        hooks.invalidate_cache(_TA8560_CLEAR_LOOP_ADDR, 2)
 
     # Simulate power key pressed at boot so PW_PowerInit does not immediately power off,
     # while also bypassing its internal 1,000,000-iteration busy-wait loop.
-    hook_opt("PowerKey_Pressed", lambda uc, _a: 1)
+    patch_opt("PowerKey_Pressed", retval=1)
 
     # Bypass external FM tuner (AR1000) I2C bit-bang probe in L1Audio_Task
-    hook_opt("FMDrv_ChipInit", lambda uc, _a: None)
+    patch_opt("FMDrv_ChipInit", retval=None)
 
     return state

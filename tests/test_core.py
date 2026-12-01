@@ -68,6 +68,74 @@ def test_hook_manager_arm_and_thumb_interworking() -> None:
     assert (uc.reg_read(UC_ARM_REG_CPSR) & 0x20) == 0x20
 
 
+def test_hook_manager_patch_return_and_oneshot_bkpt() -> None:
+    uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+    uc.ctl_set_cpu_model(UC_CPU_ARM_926)
+    buf = ctypes.create_string_buffer(0x10000)
+    uc.mem_map_ptr(0x00000000, 0x10000, UC_PROT_ALL, ctypes.addressof(buf))
+
+    # ARM caller at 0x0000: MOV R0, #11; BL 0x0100 (void); MOV R1, R0; BL 0x0140 (ret 42); B .
+    uc.mem_write(
+        0x0000,
+        struct.pack("<IIIII", 0xE3A0000B, 0xEB00003D, 0xE1A01000, 0xEB00004B, 0xEAFFFFFE),
+    )
+    # Poison callees that return 0x99 unless patched
+    uc.mem_write(0x0100, struct.pack("<II", 0xE3A00099, 0xE12FFF1E))
+    uc.mem_write(0x0140, struct.pack("<II", 0xE3A00099, 0xE12FFF1E))
+
+    # Thumb caller at 0x0200: MOVS R0, #19; BL 0x0300 (void); MOVS R1, R0; BL 0x0340 (ret 7); B .
+    uc.mem_write(
+        0x0200,
+        struct.pack("<HHHHHHH", 0x2013, 0xF000, 0xF87D, 0x1C01, 0xF000, 0xF89A, 0xE7FE),
+    )
+    uc.mem_write(0x0300, struct.pack("<HH", 0x2099, 0x4770))
+    uc.mem_write(0x0340, struct.pack("<HH", 0x2099, 0x4770))
+
+    hooks = HookManager(uc)
+    hooks.patch_return("arm_void", 0x0100, retval=None, thumb=False)
+    hooks.patch_return("arm_val", 0x0140, retval=42, thumb=False)
+    hooks.patch_return("thumb_void", 0x0300, retval=None, thumb=True)
+    hooks.patch_return("thumb_val", 0x0340, retval=7, thumb=True)
+
+    # One-shot ARM trap at 0x0400: MOV R0, #5; ADD R0, R0, #8; B .
+    uc.mem_write(0x0400, struct.pack("<III", 0xE3A00005, 0xE2800008, 0xEAFFFFFE))
+    arm_hits: list[int] = []
+    hooks.register("oneshot_arm", 0x0400, lambda u, a: arm_hits.append(a), return_to_lr=False, thumb=False, oneshot=True)
+
+    # One-shot Thumb trap inside loop at 0x0500: MOVS R2, #0; loop: ADDS R2, #3; CMP R2, #9; BLT loop
+    uc.mem_write(0x0500, struct.pack("<HHHH", 0x2200, 0x3203, 0x2A09, 0xDBFC))
+    thumb_hits: list[int] = []
+    hooks.register("oneshot_thumb", 0x0502, lambda u, a: thumb_hits.append(a), return_to_lr=False, thumb=True, oneshot=True)
+
+    def run_to(start: int, stop: int) -> None:
+        pc = start
+        for _ in range(10):
+            hooks.pending_resume_pc = None
+            uc.emu_start(pc, stop, count=40)
+            if hooks.pending_resume_pc is None:
+                break
+            pc = hooks.pending_resume_pc
+
+    run_to(0x0000, 0x0010)
+    assert uc.reg_read(UC_ARM_REG_R1) == 11
+    assert uc.reg_read(UC_ARM_REG_R0) == 42
+
+    uc.reg_write(UC_ARM_REG_R0, 0)
+    uc.reg_write(UC_ARM_REG_R1, 0)
+    run_to(0x0201, 0x020C)
+    assert uc.reg_read(UC_ARM_REG_R1) == 19
+    assert uc.reg_read(UC_ARM_REG_R0) == 7
+
+    uc.reg_write(UC_ARM_REG_R0, 0)
+    run_to(0x0400, 0x0408)
+    assert arm_hits == [0x0400]
+    assert uc.reg_read(UC_ARM_REG_R0) == 13
+
+    run_to(0x0501, 0x0508)
+    assert thumb_hits == [0x0502]
+    assert uc.reg_read(UC_ARM_REG_R0 + 2) == 9  # R2 incremented 3 times across restored instruction
+
+
 def test_machine_dual_alias_and_dp0_loaded() -> None:
     m = MT6235Machine(FW_DIR)
     # Dual-alias test on unused RAM offset in upper 32MB

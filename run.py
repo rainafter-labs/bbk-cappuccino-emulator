@@ -3,8 +3,6 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from unicorn import UC_HOOK_CODE
-
 from mtk6235.machine import MT6235Machine
 
 
@@ -16,17 +14,23 @@ class BootAnimSkipper:
         self._armed = False
         self._pressed = False
         self._released = False
-        self._press_step = 0
-        self._hook_handle = None
-        addr = machine.syms.get("delay_animation_play")
-        if addr is not None:
-            clean = addr & ~1
+        self._press_tick = 0
+        sym = machine.syms.get_symbol("delay_animation_play")
+        if sym is not None and not machine.hooks.is_handled(sym.addr):
 
-            def _on_delay(_uc: object, _addr: int, _size: int, _ud: object) -> None:
+            def _on_delay(_uc: object, _addr: int) -> None:
                 self._armed = True
 
-            self._cb = _on_delay
-            self._hook_handle = machine.uc.hook_add(UC_HOOK_CODE, _on_delay, begin=clean, end=clean)
+            machine.hooks.register(
+                "BootAnimSkipper.delay_animation_play",
+                sym.addr,
+                _on_delay,
+                return_to_lr=False,
+                thumb=(sym.kind == "T"),
+                oneshot=True,
+            )
+        elif sym is not None:
+            self._armed = True
 
     def step(self) -> None:
         if self._released or not self._armed:
@@ -36,8 +40,8 @@ class BootAnimSkipper:
             if self._machine.lcd.frame_count >= 9:
                 self._machine.keypad.press("OK")
                 self._pressed = True
-                self._press_step = self._machine.total_steps
-        elif self._machine.total_steps - self._press_step >= 1_500_000:
+                self._press_tick = self._machine.tdma_ticks
+        elif self._machine.tdma_ticks - self._press_tick >= 30:
             self._machine.keypad.release("OK")
             self._released = True
 
@@ -55,6 +59,11 @@ def main() -> int:
         action="store_true",
         help="Automatically press OK after boot video starts to enter desktop faster",
     )
+    parser.add_argument(
+        "--unthrottled",
+        action="store_true",
+        help="Disable 1.0x real-time RTOS clock pacing in GUI mode",
+    )
     args = parser.parse_args()
 
     fw_dir = Path(args.firmware)
@@ -71,7 +80,7 @@ def main() -> int:
         else:
             steps_done = 0
             while steps_done < args.max_steps:
-                chunk = min(50_000, args.max_steps - steps_done)
+                chunk = min(250_000, args.max_steps - steps_done)
                 ok, used = machine.step_slice(chunk)
                 steps_done += used
                 skipper.step()
@@ -91,6 +100,7 @@ def main() -> int:
         machine,
         scale=args.scale,
         on_step=skipper.step if skipper is not None else None,
+        throttle=not args.unthrottled,
     )
 
 

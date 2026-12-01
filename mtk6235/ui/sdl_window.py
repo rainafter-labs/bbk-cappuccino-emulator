@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Callable
 
 import pygame
 
+from ..machine import TDMA_TICK_SECONDS
 from ..mmio.lcd import LCD_HEIGHT, LCD_WIDTH
 
 if TYPE_CHECKING:
@@ -60,6 +61,7 @@ def run_sdl_loop(
     machine: MT6235Machine,
     scale: int = 2,
     on_step: Callable[[], None] | None = None,
+    throttle: bool = True,
 ) -> int:
     """Run Unicorn slices in an interactive 240x320 scaled Pygame/SDL2 window."""
     scale = max(1, scale)
@@ -69,12 +71,28 @@ def run_sdl_loop(
     pygame.init()
     screen = pygame.display.set_mode((win_w, win_h))
     pygame.display.set_caption("BBK i518B (MT6235B) Emulator")
+    screen.fill((0, 0, 0))
+    pygame.display.flip()
     clock = pygame.time.Clock()
+    scaled_surf = (
+        pygame.Surface((win_w, win_h), 0, 24, (0x0000FF, 0x00FF00, 0xFF0000, 0))
+        if scale != 1
+        else None
+    )
 
     running = True
     exit_code = 0
+    last_frame_count = -1
+    wall_anchor: float | None = None
+    tick_anchor = 0
+    last_stat_wall = time.monotonic()
+    last_stat_ticks = machine.tdma_ticks
+    last_stat_frames = machine.lcd.frame_count
+
     try:
         while running:
+            frame_start = time.monotonic()
+            had_key_event = False
             for ev in pygame.event.get():
                 if ev.type == pygame.QUIT:
                     running = False
@@ -83,30 +101,70 @@ def run_sdl_loop(
                     mapped = PC_KEY_MAP.get(ev.key)
                     if mapped is not None:
                         machine.keypad.press(mapped)
+                        had_key_event = True
                 elif ev.type == pygame.KEYUP:
                     mapped = PC_KEY_MAP.get(ev.key)
                     if mapped is not None:
                         machine.keypad.release(mapped)
+                        had_key_event = True
 
-            # Execute slices within ~15ms budget per ~30 FPS GUI tick so input stays responsive
-            deadline = time.monotonic() + 0.015
-            while running and time.monotonic() < deadline:
-                ok, _ = machine.step_slice(50_000)
-                if on_step is not None:
-                    on_step()
-                if not ok:
-                    exit_code = 1
-                    running = False
-                    break
+            if not running:
+                break
 
-            surf = pygame.image.frombuffer(
-                bytes(machine.lcd.framebuffer), (LCD_WIDTH, LCD_HEIGHT), "RGB"
-            )
-            if scale != 1:
-                surf = pygame.transform.scale(surf, (win_w, win_h))
-            screen.blit(surf, (0, 0))
-            pygame.display.flip()
-            clock.tick(30)
+            # Reserve up to ~14ms per 60 Hz frame for emulation; pace RTOS to 1.0x real-time.
+            deadline = frame_start + 0.014
+            if not throttle or not machine._rtos_started:
+                while running and time.monotonic() < deadline:
+                    ok, _ = machine.step_slice(250_000)
+                    if on_step is not None:
+                        on_step()
+                    if not ok:
+                        exit_code = 1
+                        running = False
+                        break
+            else:
+                if wall_anchor is None:
+                    wall_anchor = frame_start
+                    tick_anchor = machine.tdma_ticks
+                target_ticks = tick_anchor + int((frame_start - wall_anchor) / TDMA_TICK_SECONDS)
+                if target_ticks - machine.tdma_ticks > 22:  # Cap backlog (~100ms) after heavy work
+                    wall_anchor = frame_start
+                    tick_anchor = machine.tdma_ticks
+                    target_ticks = tick_anchor + 4
+                while (
+                    running
+                    and (machine.tdma_ticks < target_ticks or had_key_event)
+                    and time.monotonic() < deadline
+                ):
+                    had_key_event = False
+                    ok, _ = machine.step_slice(250_000)
+                    if on_step is not None:
+                        on_step()
+                    if not ok:
+                        exit_code = 1
+                        running = False
+                        break
+
+            if machine.lcd.frame_count != last_frame_count:
+                last_frame_count = machine.lcd.frame_count
+                if scaled_surf is None:
+                    screen.blit(machine.lcd.fb_surface, (0, 0))
+                else:
+                    pygame.transform.scale(machine.lcd.fb_surface, (win_w, win_h), scaled_surf)
+                    screen.blit(scaled_surf, (0, 0))
+                pygame.display.flip()
+
+            now = time.monotonic()
+            dt = now - last_stat_wall
+            if dt >= 1.0:
+                speed = ((machine.tdma_ticks - last_stat_ticks) * TDMA_TICK_SECONDS) / dt
+                fps = (machine.lcd.frame_count - last_stat_frames) / dt
+                pygame.display.set_caption(f"BBK i518B (MT6235B) | {speed:.2f}x | {fps:.0f} FPS")
+                last_stat_wall = now
+                last_stat_ticks = machine.tdma_ticks
+                last_stat_frames = machine.lcd.frame_count
+
+            clock.tick(60)
     finally:
         machine.disk.flush()
         pygame.quit()

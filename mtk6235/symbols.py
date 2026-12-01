@@ -49,6 +49,14 @@ class SymbolTable:
             return None
         return entries[0].addr
 
+    def get_symbol(self, name: str) -> Symbol | None:
+        entries = self._by_name.get(name)
+        return entries[0] if entries else None
+
+    def is_thumb(self, name: str) -> bool:
+        sym = self.get_symbol(name)
+        return sym is not None and sym.kind == "T"
+
     def require(self, name: str) -> int:
         addr = self.get(name)
         if addr is None:

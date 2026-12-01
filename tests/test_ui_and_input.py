@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import struct
 from pathlib import Path
 
 from PIL import Image
@@ -259,3 +260,95 @@ def test_boot_reaches_desktop_and_opens_main_menu(tmp_path: Path) -> None:
     fb = machine.lcd.framebuffer
     unique_samples = {tuple(fb[i : i + 3]) for i in range(0, len(fb), 99)}
     assert len(unique_samples) > 10
+
+
+def test_lcd_odd_width_and_alpha_formats() -> None:
+    ram = ctypes.create_string_buffer(2 * 1024 * 1024)
+    lcd = LcdDevice(ram_buf=ram)
+
+    # Layer 0: odd width 83x5 RGB565 (triggers SDL2 4-byte row pitch padding)
+    w, h = 83, 5
+    l0_addr = 0x00100000
+    src565 = bytearray()
+    for y in range(h):
+        for x in range(w):
+            # Unique pattern so any row-pitch skew fails immediately
+            c565 = ((x & 0x1F) << 11) | (((y * 12) & 0x3F) << 5) | (((x + y) & 0x1F))
+            src565.extend(struct.pack("<H", c565))
+    ctypes.memmove(ctypes.addressof(ram) + l0_addr, bytes(src565), len(src565))
+
+    # Layer 1: 4x1 ARGB8888 (fmt=0, bit 19) with a=0 transparent, a=255 opaque green, a=128 blended
+    l1_addr = 0x00110000
+    argb = bytes([
+        255, 0, 0, 0,     # (0,0): B=255, alpha=0 -> invisible
+        0, 255, 0, 255,   # (1,0): G=255, alpha=255 -> solid green
+        0, 0, 255, 128,   # (2,0): R=255, alpha=128 -> semi-transparent red
+        255, 255, 255, 255,
+    ])
+    ctypes.memmove(ctypes.addressof(ram) + l1_addr, argb, len(argb))
+
+    # Layer 2: 2x1 BGR24 (fmt=3) with colorkey=0x112233 at (0,0) and opaque 0x445566 at (1,0)
+    l2_addr = 0x00120000
+    bgr24 = bytes([0x33, 0x22, 0x11, 0x66, 0x55, 0x44])
+    ctypes.memmove(ctypes.addressof(ram) + l2_addr, bgr24, len(bgr24))
+
+    lcd.write(0x006C, 4, 0x00000000)  # black BG
+    lcd.write(0x0054, 4, ((512 + 2) << 16) | (512 + 1))  # ROI screen (1, 2)
+    lcd.write(0x0060, 4, (h << 16) | w)  # ROI 83x5
+
+    # Configure Layer 0 at (1, 2)
+    lcd.write(0x0070, 4, 0x0200)  # RGB565
+    lcd.write(0x0078, 4, ((512 + 2) << 16) | (512 + 1))
+    lcd.write(0x007C, 4, l0_addr)
+    lcd.write(0x0080, 4, (h << 16) | w)
+
+    # Verify odd-width W2M RGB565 -> ARGB8888 -> RGB888 with Layer 0 alone
+    w2m565 = 0x00180000
+    lcd.write(0x0048, 4, 0x0000)  # packed RGB565
+    lcd.write(0x004C, 4, w2m565)
+    lcd.write(0x0050, 4, 0x80004000)  # Layer 0 + W2M only
+    lcd.write(0x000C, 4, 0x8000)
+    assert bytes(ram[w2m565 : w2m565 + len(src565)]) == bytes(src565)
+
+    w2m32 = 0x00190000
+    lcd.write(0x0048, 4, 0x0002)  # ARGB8888
+    lcd.write(0x004C, 4, w2m32)
+    lcd.write(0x000C, 4, 0x8000)
+    last_px = w2m32 + (w * h - 1) * 4
+    assert ram[last_px + 3] == b"\xFF"
+
+    w2m24 = 0x001A0000
+    lcd.write(0x0048, 4, 0x0004)  # RGB888 (BGR byte order)
+    lcd.write(0x004C, 4, w2m24)
+    lcd.write(0x000C, 4, 0x8000)
+    # Pixel (82, 4): r5=18 -> 0x94, g6=48 -> 0xC2/0xC3, b5=22 -> 0xB4/0xB5
+    p82_4 = w2m24 + ((4 * w + 82) * 3)
+    b82, g82, r82 = bytes(ram[p82_4 : p82_4 + 3])
+    assert (r82 >> 3, g82 >> 2, b82 >> 3) == (18, 48, 22)
+
+    # Now composite Layer 0 + Layer 1 (at (1, 2)) + Layer 2 (at (11, 2)) onto LCM display
+    lcd.write(0x0090, 4, 0x00080000)  # Layer 1 ARGB8888
+    lcd.write(0x0098, 4, ((512 + 2) << 16) | (512 + 1))
+    lcd.write(0x009C, 4, l1_addr)
+    lcd.write(0x00A0, 4, (1 << 16) | 4)
+
+    lcd.write(0x00B0, 4, (3 << 9) | (1 << 14))  # Layer 2 BGR24 + colorkey
+    lcd.write(0x00B4, 4, 0x00112233)
+    lcd.write(0x00B8, 4, ((512 + 2) << 16) | (512 + 11))
+    lcd.write(0x00BC, 4, l2_addr)
+    lcd.write(0x00C0, 4, (1 << 16) | 2)
+
+    lcd.write(0x0050, 4, 0xE0008000)  # Layers 0, 1, 2 + LCM display
+    lcd.write(0x000C, 4, 0x8000)
+
+    def px(x: int, y: int) -> tuple[int, int, int]:
+        off = (y * LCD_WIDTH + x) * 3
+        return (lcd.framebuffer[off], lcd.framebuffer[off + 1], lcd.framebuffer[off + 2])
+
+    assert px(1, 2) == (0, 0, 0)         # Layer 1 alpha=0 preserved Layer 0 (0,0,0)
+    assert px(2, 2) == (0, 255, 0)       # Layer 1 alpha=255 solid green
+    assert px(3, 2)[0] > 100             # Layer 1 alpha=128 blended red
+    assert px(11, 2) != (0x11, 0x22, 0x33)  # Layer 2 colorkey skipped
+    assert px(12, 2) == (0x44, 0x55, 0x66)  # Layer 2 opaque BGR24 drawn
+    pr, pg, pb = px(83, 6)               # Layer 0 odd-width bottom-right corner unskewed
+    assert (pr >> 3, pg >> 2, pb >> 3) == (18, 48, 22)

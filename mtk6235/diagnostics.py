@@ -76,18 +76,25 @@ class Diagnostics:
         self.assert_count = 0
 
     def install(self) -> None:
-        assert_addr = self.syms.get("kal_assert_fail")
-        if assert_addr is not None:
-            self.hooks.register("kal_assert_fail", assert_addr, self._on_assert, return_to_lr=False)
+        assert_sym = self.syms.get_symbol("kal_assert_fail")
+        if assert_sym is not None:
+            self.hooks.register(
+                "kal_assert_fail",
+                assert_sym.addr,
+                self._on_assert,
+                return_to_lr=False,
+                thumb=(assert_sym.kind == "T"),
+            )
 
         for fname in ("kal_fatal_error_handler", "fatal_error_handler"):
-            faddr = self.syms.get(fname)
-            if faddr is not None:
+            fsym = self.syms.get_symbol(fname)
+            if fsym is not None:
                 self.hooks.register(
                     fname,
-                    faddr,
+                    fsym.addr,
                     lambda uc, addr, fn=fname: self._on_fatal(fn, addr),
                     return_to_lr=False,
+                    thumb=(fsym.kind == "T"),
                 )
 
         # Exception vector handlers in ROM (0x278 undef, 0x288 swi, 0x298 prefetch, 0x2b8 data abort)
@@ -102,6 +109,7 @@ class Diagnostics:
                 vec_addr,
                 lambda uc, addr, vn=vec_name: self._on_exception(vn, addr),
                 return_to_lr=False,
+                thumb=False,
             )
 
         self.uc.hook_add(

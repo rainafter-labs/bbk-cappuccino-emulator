@@ -4,7 +4,7 @@ import ctypes
 from pathlib import Path
 from typing import Callable
 
-from unicorn import UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_ARM, UC_PROT_ALL, Uc, UcError
+from unicorn import UC_ARCH_ARM, UC_MODE_ARM, UC_PROT_ALL, Uc, UcError
 from unicorn.arm_const import (
     UC_ARM_REG_CPSR,
     UC_ARM_REG_LR,
@@ -33,7 +33,29 @@ SECONDARY_ROM_OFFSET = 0x0051BB44
 DEMAND_PAGING_BASE = 0xF2000000
 DEMAND_PAGING_SIZE = 32 * 1024 * 1024
 CTIRQ1_STEP_INTERVAL = 500_000
+TDMA_TICK_SECONDS = 0.0046153846  # ~4.615ms GSM TDMA frame
 IRQ_VECTOR_ADDR = 0x00000018
+
+_MILESTONE_NAMES = [
+    "INT_Initialize",
+    "INT_InitRegions",
+    "INC_Initialize",
+    "Application_Initialize",
+    "Drv_Init_Phase1",
+    "PW_PowerInit",
+    "NFB_InitThirdROM",
+    "NFB_LoadingSecondaryMAUI",
+    "Drv_Init_Phase2",
+    "mainp",
+    "TCT_Schedule",
+    "L1D_WIN_Init",
+    "bmt_task_main",
+    "nvram_init",
+    "MMI_task",
+    "EntryIdleScreen",
+    "EntryScrnSimErrorScreen",
+    "DRV_POWEROFF",
+]
 
 
 class MT6235Machine:
@@ -90,16 +112,22 @@ class MT6235Machine:
 
         self.cp15 = install_boot_mmu_hooks(self.hooks, self.syms)
         install_fdm5_hooks(self.hooks, self.syms, self.disk)
-        self.milestones_hit: list[str] = []
-        self._install_milestones()
 
         self.pc = 0x00000000
         self.total_steps = 0
         self.irq_injected_count = 0
+        self.tdma_ticks = 0
         self._steps_since_tick = 0
         self._rtos_started = False
-        self._skip_next_idle_stop = False
-        self._install_idle_hook()
+        self._yielded_in_idle = False
+
+        self.milestones_hit: list[str] = []
+        self._itcm_milestones: list[tuple[str, int, bool]] = []
+        self._install_milestones()
+
+    @property
+    def virtual_time_s(self) -> float:
+        return self.tdma_ticks * TDMA_TICK_SECONDS
 
     def _register_devices(self) -> None:
         for base, size, dev in create_system_devices():
@@ -129,41 +157,64 @@ class MT6235Machine:
         self.lcd_bus.register(0x90000000, 0x10000, self.lcd)
         self.share_bus.register(0xA0000000, 0x02000000, self.dsp_share)
 
+    def _record_milestone(self, name: str, addr: int) -> None:
+        self.milestones_hit.append(name)
+        print(f"[MILESTONE] {name} @ 0x{addr:08x}")
+
+    def _register_milestone_trap(self, name: str, addr: int, is_thumb: bool) -> None:
+        def _on_hit(_uc: Uc, a: int, nm: str = name) -> None:
+            self._record_milestone(nm, a)
+            if nm == "INC_Initialize":
+                self._install_itcm_traps()
+            elif nm == "TCT_Schedule":
+                self._rtos_started = True
+
+        self.hooks.register(
+            f"milestone:{name}",
+            addr,
+            _on_hit,
+            return_to_lr=False,
+            thumb=is_thumb,
+            oneshot=True,
+        )
+
     def _install_milestones(self) -> None:
-        names = [
-            "INT_Initialize",
-            "INT_InitRegions",
-            "INC_Initialize",
-            "Application_Initialize",
-            "Drv_Init_Phase1",
-            "PW_PowerInit",
-            "NFB_InitThirdROM",
-            "NFB_LoadingSecondaryMAUI",
-            "Drv_Init_Phase2",
-            "mainp",
-            "TCT_Schedule",
-            "L1D_WIN_Init",
-            "bmt_task_main",
-            "nvram_init",
-            "MMI_task",
-            "EntryIdleScreen",
-            "EntryScrnSimErrorScreen",
-            "DRV_POWEROFF",
-        ]
-        for name in names:
-            addr = self.syms.get(name)
-            if addr is None:
+        for name in _MILESTONE_NAMES:
+            sym = self.syms.get_symbol(name)
+            if sym is None or self.hooks.is_handled(sym.addr):
                 continue
-            clean = addr & ~1
-            seen = [0]
+            is_thumb = sym.kind == "T"
+            if sym.addr >= 0x50000000:
+                # ITCM is copied from ROM by INT_InitRegions; defer traps until INC_Initialize.
+                self._itcm_milestones.append((name, sym.addr, is_thumb))
+            else:
+                self._register_milestone_trap(name, sym.addr, is_thumb)
 
-            def _on_hit(uc: Uc, a: int, s: int, ud: object, nm: str = name, cnt: list[int] = seen) -> None:
-                cnt[0] += 1
-                if cnt[0] <= 2:
-                    self.milestones_hit.append(nm)
-                    print(f"[MILESTONE] {nm} @ 0x{a:08x} (hit #{cnt[0]})")
+    def _install_itcm_traps(self) -> None:
+        for name, addr, is_thumb in self._itcm_milestones:
+            if not self.hooks.is_handled(addr):
+                self._register_milestone_trap(name, addr, is_thumb)
+        self._itcm_milestones.clear()
 
-            self.uc.hook_add(UC_HOOK_CODE, _on_hit, begin=clean, end=clean)
+        # IdleTask (0x50000ef0) enters its IRQ-enabled idle wait loop at +0x1a (0x50000f0a).
+        idle_addr = self.syms.get("IdleTask")
+        if idle_addr is not None:
+            yield_pc = (idle_addr & ~1) + 0x1A
+            if not self.hooks.is_handled(yield_pc):
+
+                def _on_idle_yield(uc: Uc, _addr: int) -> None:
+                    self._yielded_in_idle = True
+                    self.hooks.pending_resume_pc = yield_pc | 1
+                    uc.emu_stop()
+
+                self.hooks.register(
+                    "IdleTask.yield",
+                    yield_pc,
+                    _on_idle_yield,
+                    return_to_lr=False,
+                    thumb=True,
+                    oneshot=False,
+                )
 
     def _map_memory(self) -> None:
         ram_ptr = ctypes.addressof(self._ram_buf)
@@ -190,29 +241,6 @@ class MT6235Machine:
         ctypes.memmove(ctypes.addressof(self._ram_buf) + SECONDARY_ROM_OFFSET, sec_bytes, len(sec_bytes))
         ctypes.memmove(ctypes.addressof(self._dp0_buf), dp0_bytes, len(dp0_bytes))
 
-    def _install_idle_hook(self) -> None:
-        # IdleTask (0x50000ef0) disables IRQ at +0x1a (0x50000f0a) and restores right before branching
-        # back there; stopping once at 0x50000f0a advances virtual time immediately instead of spinning.
-        idle_addr = self.syms.get("IdleTask")
-        if idle_addr is None:
-            return
-        yield_pc = (idle_addr & ~1) + 0x1A
-
-        def _on_idle_loop(uc: Uc, addr: int, size: int, ud: object) -> None:
-            if not self._rtos_started:
-                return
-            if self._skip_next_idle_stop:
-                self._skip_next_idle_stop = False
-                return
-            if (uc.reg_read(UC_ARM_REG_CPSR) & 0x80) != 0:
-                return
-            self._skip_next_idle_stop = True
-            if not self.cirq.has_pending_irq():
-                self._advance_timers(CTIRQ1_STEP_INTERVAL)
-            uc.emu_stop()
-
-        self.uc.hook_add(UC_HOOK_CODE, _on_idle_loop, begin=yield_pc, end=yield_pc)
-
     def _advance_timers(self, steps: int) -> None:
         if not self._rtos_started and "TCT_Schedule" in self.milestones_hit:
             self._rtos_started = True
@@ -221,6 +249,7 @@ class MT6235Machine:
         self._steps_since_tick += steps
         while self._steps_since_tick >= CTIRQ1_STEP_INTERVAL:
             self._steps_since_tick -= CTIRQ1_STEP_INTERVAL
+            self.tdma_ticks += 1
             # ~4.615ms GSM TDMA frame tick: DSP watchdog ack + SIM + 32kHz tick + CTIRQ1 + GPT tick
             self.dsp_share.on_frame_tick()
             self.sim.on_frame_tick()
@@ -253,6 +282,8 @@ class MT6235Machine:
         if self._rtos_started:
             self._maybe_inject_irq()
         self.hooks.pending_resume_pc = None
+        self.hooks.unhandled_intr = None
+        self._yielded_in_idle = False
         start_pc = self.pc
         try:
             self.uc.emu_start(start_pc, 0xFFFFFFFE, count=count)
@@ -262,25 +293,44 @@ class MT6235Machine:
             if self.diag.fatal_error is None:
                 self.diag.fatal_error = f"UcError at PC=0x{self.pc:08x}: {exc}"
             return False, used
-        used = 64 if self.hooks.pending_resume_pc is not None else count
-        self.total_steps += used
+
+        if self.hooks.unhandled_intr is not None:
+            intno, intr_pc = self.hooks.unhandled_intr
+            if self.diag.fatal_error is None:
+                self.diag.fatal_error = f"Unhandled interrupt {intno} at PC=0x{intr_pc:08x}"
+            return False, 64
 
         if self.diag.fatal_error is not None:
+            used = 64 if self.hooks.pending_resume_pc is not None else count
+            self.total_steps += used
             return False, used
 
-        if self.hooks.pending_resume_pc is not None:
+        if self._yielded_in_idle:
+            used = min(count, 50_000)
+            self.total_steps += used
+            assert self.hooks.pending_resume_pc is not None
             self.pc = self.hooks.pending_resume_pc
-        else:
-            raw_pc = self.uc.reg_read(UC_ARM_REG_PC) & ~1
-            thumb = bool(self.uc.reg_read(UC_ARM_REG_CPSR) & 0x20)
-            self.pc = raw_pc | (1 if thumb else 0)
+            if self._rtos_started and not self.cirq.has_pending_irq():
+                self._advance_timers(CTIRQ1_STEP_INTERVAL)
+            return True, used
 
+        if self.hooks.pending_resume_pc is not None:
+            used = 64
+            self.total_steps += used
+            self.pc = self.hooks.pending_resume_pc
+            self._advance_timers(used)
+            return True, used
+
+        used = count
+        self.total_steps += used
+        raw_pc = self.uc.reg_read(UC_ARM_REG_PC) & ~1
+        thumb = bool(self.uc.reg_read(UC_ARM_REG_CPSR) & 0x20)
+        self.pc = raw_pc | (1 if thumb else 0)
         self._advance_timers(used)
 
-        # Idle-loop acceleration: immediately fast-forward virtual clock to next frame tick
+        # Fallback idle-loop acceleration (e.g. TCT_Schedule wait loop when not on BKPT)
         if (
             self._rtos_started
-            and self.hooks.pending_resume_pc is None
             and not self.cirq.has_pending_irq()
             and self._is_idle_pc(self.pc)
             and (self.uc.reg_read(UC_ARM_REG_CPSR) & 0x80) == 0
@@ -289,7 +339,7 @@ class MT6235Machine:
 
         return True, used
 
-    def run(self, max_steps: int = 1_000_000, slice_size: int = 50_000) -> None:
+    def run(self, max_steps: int = 1_000_000, slice_size: int = 250_000) -> None:
         steps_done = 0
         hook_exits = 0
         max_hook_exits = max_steps
