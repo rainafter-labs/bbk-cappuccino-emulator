@@ -67,7 +67,12 @@ def main() -> int:
     parser.add_argument("--sd-img", default=None, help="Path to virtual TF/SD card FAT16 image")
     parser.add_argument("--sd-pack", default=None, help="Path to bbk_i518_pack directory for building SD image")
     parser.add_argument("--no-sd", action="store_true", help="Disable virtual TF/SD card (E:\\)")
-    parser.add_argument("--no-sim", action="store_true", help="Boot without Virtual SIM card")
+    parser.add_argument(
+        "--virtual-sim",
+        action="store_true",
+        help="Enable Virtual SIM card with simulated GSM/GPRS network and full signal",
+    )
+    parser.add_argument("--no-sim", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--no-audio", action="store_true", help="Disable host audio playback")
     args = parser.parse_args()
 
@@ -75,12 +80,13 @@ def main() -> int:
     if not fw_dir.exists():
         raise FileNotFoundError(f"Firmware directory not found: {fw_dir}")
 
+    enable_vsim = bool(args.virtual_sim and not args.no_sim)
     machine = MT6235Machine(
         fw_dir,
         sd_path=args.sd_img,
         sd_pack_dir=args.sd_pack,
         enable_sd=not args.no_sd,
-        enable_virtual_sim=not args.no_sim,
+        enable_virtual_sim=enable_vsim,
         enable_audio=(not args.headless) and (not args.no_audio),
         trace_mmio=args.trace_mmio,
         dump_fb=args.dump_fb,

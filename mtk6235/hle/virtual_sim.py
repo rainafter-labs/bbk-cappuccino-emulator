@@ -2,14 +2,32 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from unicorn import Uc
+from unicorn.arm_const import UC_ARM_REG_R0
 
 from ..symbols import SymbolTable
 from .hooks import HookManager
 
+if TYPE_CHECKING:
+    from .ilm import GuestIlmInjector
+
 # Address inside usim_dcb where L1usim_Reset stores card presence (0xf14e5024 + 0x1b2)
 _USIM_DCB_PRESENT_ADDR = 0xF14E5024 + 0x1B2
+
+# MTK protocol stack routing constants for GSM/GPRS network registration simulation
+_MOD_MM = 5
+_MOD_RAC = 14
+_GMMREG_SAP = 1
+_MSG_ID_GMMREG_ATTACH_CNF = 0x0750
+_MSG_ID_GMMREG_CELL_INFO_UPDATE_IND = 0x0757
+_MSG_ID_RRM_RAC_POWER_LEVEL_IND = 0x0764
+
+# China Mobile PLMN "46000" encoded in 3GPP plmn_id_struct (mcc1, mcc2, mnc3=0x0F, mnc1, mnc2, mcc3)
+_PLMN_CHINA_MOBILE = bytes([6, 4, 0x0F, 0, 0, 0])
+# cell_info_and_rat_struct (12 bytes): plmn_id[6] + lac[2] + rac(u8) + rat(u8) + cell_id(u16 LE)
+_CELL_INFO_CHINA_MOBILE = _PLMN_CHINA_MOBILE + struct.pack("<BBBBH", 0x00, 0x01, 0x00, 0x00, 0x0001)
 
 
 @dataclass
@@ -60,6 +78,7 @@ class VirtualSimCard:
         self.last_response = b""
         self.reset_count = 0
         self.apdu_count = 0
+        self.attach_count = 0
 
     def make_select_header(self, fid: int) -> bytes | None:
         if fid in (0x3F00, 0x7F20, 0x7F10, 0x7F21):
@@ -155,8 +174,13 @@ class VirtualSimCard:
         return 0x6D00, b""
 
 
-def install_virtual_sim_hooks(hooks: HookManager, syms: SymbolTable) -> VirtualSimCard:
-    """Hook L1sim_* driver API so MAUI boots with a ready virtual GSM SIM card."""
+def install_virtual_sim_hooks(
+    hooks: HookManager,
+    syms: SymbolTable,
+    *,
+    ilm_injector: GuestIlmInjector | None = None,
+) -> VirtualSimCard:
+    """Hook L1sim_* and RAC attach API so MAUI boots with a ready virtual GSM SIM + full signal."""
     sim = VirtualSimCard()
 
     def _l1sim_reset_all(uc: Uc, _a: int) -> int:
@@ -189,6 +213,24 @@ def install_virtual_sim_hooks(hooks: HookManager, syms: SymbolTable) -> VirtualS
             uc.mem_write(rx_sz_ptr, struct.pack("<I", len(rx)))
         return sw
 
+    def _rac_send_attach_req(uc: Uc, _a: int) -> None:
+        req_attach_type = uc.reg_read(UC_ARM_REG_R0) & 0xFF
+        # Report CS+PS combined attach (2) unless explicitly PS-only (1)
+        cnf_attach_type = 2 if req_attach_type in (0, 2) else 1
+        sim.attach_count += 1
+        if ilm_injector is None:
+            return None
+        # 1. Cell info with PLMN 46000 (China Mobile) + EGPRS supported (+16 = 1)
+        cell_payload = _CELL_INFO_CHINA_MOBILE + bytes([1, 0, 0, 0])
+        ilm_injector.enqueue(_MOD_MM, _MOD_RAC, _GMMREG_SAP, _MSG_ID_GMMREG_CELL_INFO_UPDATE_IND, cell_payload)
+        # 2. Attach confirmation (CS + PS attached, full service)
+        attach_payload = bytes([cnf_attach_type, 0]) + _CELL_INFO_CHINA_MOBILE
+        ilm_injector.enqueue(_MOD_MM, _MOD_RAC, _GMMREG_SAP, _MSG_ID_GMMREG_ATTACH_CNF, attach_payload)
+        # 3. Strong RSSI signal level (rx_level=28 -> 100%, 5 bars)
+        rssi_payload = bytes([28, 0, 1, 0])
+        ilm_injector.enqueue(_MOD_MM, _MOD_RAC, _GMMREG_SAP, _MSG_ID_RRM_RAC_POWER_LEVEL_IND, rssi_payload)
+        return None
+
     def _reg(name: str, cb) -> None:
         sym = syms.get_symbol(name)
         if sym is not None:
@@ -197,6 +239,8 @@ def install_virtual_sim_hooks(hooks: HookManager, syms: SymbolTable) -> VirtualS
     _reg("L1sim_Reset_All", _l1sim_reset_all)
     _reg("L1sim_Get_Card_Info_All", _l1sim_get_card_info_all)
     _reg("L1sim_Cmd_All", _l1sim_cmd_all)
+    if ilm_injector is not None:
+        _reg("rac_send_attach_req", _rac_send_attach_req)
 
     pw = syms.get_symbol("L1sim_PowerOff_All")
     if pw is not None:

@@ -450,6 +450,26 @@ def test_boot_with_virtual_sim_and_sd_card(tmp_path: Path) -> None:
         assert "EntryIdleScreen" in m.milestones_hit
         assert m.sd_disk is not None and m.sd_disk.mounted is True
         assert m.virtual_sim is not None and m.virtual_sim.apdu_count > 10
+        assert m.virtual_sim.attach_count >= 1
+
+        # Wait briefly so RAC -> L4C -> MMI processes registration & RSSI ILMs
+        t_wait = m.tdma_ticks + 220
+        while m.tdma_ticks < t_wait:
+            ok, _ = m.step_slice(250_000)
+            assert ok, m.diag.fatal_error
+            skipper.step()
+
+        assert m.ilm_injector.dispatched_count >= 3
+        assert m.uc.mem_read(0xF05085CC + 2, 1)[0] == 2  # g_pwr_context current_service_type == FULL_SERVICE
+        assert m.uc.mem_read(0xF1649A62, 1)[0] == 100    # gSignalStrengthLevel == 100
+        prov_raw = bytes(m.uc.mem_read(0xF1649A7E, 40))
+        prov_chars = []
+        for idx in range(0, len(prov_raw), 2):
+            code_u = struct.unpack("<H", prov_raw[idx : idx + 2])[0]
+            if code_u == 0:
+                break
+            prov_chars.append(chr(code_u))
+        assert "中国移动" in "".join(prov_chars)
 
         mp4 = m.read_guest_file(r"D:\POWERONOFF.mp4")
         assert mp4 is not None and len(mp4) > 1000 and b"ftyp" in mp4[:64]
@@ -677,3 +697,67 @@ def test_play_media_file_portion_uses_millisecond_range() -> None:
     assert calls[0][2:4] == (400, 900)
     assert len(calls[1][1]) == len(wav_1500ms)
     assert calls[1][2:4] == (600, 0)
+
+
+def test_virtual_sim_disabled_by_default(tmp_path: Path, monkeypatch) -> None:
+    import inspect
+    import sys
+
+    sig = inspect.signature(MT6235Machine.__init__)
+    assert sig.parameters["enable_virtual_sim"].default is False
+
+    m = MT6235Machine(FW_DIR, disk_path=tmp_path / "default_sim_nand.img", enable_sd=False)
+    try:
+        assert m.virtual_sim is None
+    finally:
+        m.disk.flush()
+
+    captured: dict[str, object] = {}
+
+    class _DummyAudio:
+        def shutdown(self) -> None:
+            pass
+
+    class _DummyDisk:
+        def flush(self) -> None:
+            pass
+
+    class _DummyLcd:
+        frame_count = 0
+        saved_count = 0
+
+    class _DummyDiag:
+        fatal_error = None
+
+    class _FakeMachine:
+        def __init__(self, *args, **kwargs) -> None:
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+            self.syms = {}
+            self.lcd = _DummyLcd()
+            self.diag = _DummyDiag()
+            self.audio = _DummyAudio()
+            self.disk = _DummyDisk()
+            self.sd_disk = None
+            self.total_steps = 0
+            self.irq_injected_count = 0
+
+        def run(self, max_steps: int = 0) -> None:
+            del max_steps
+
+        def status_summary(self) -> str:
+            return "ok"
+
+    import run as run_mod
+
+    monkeypatch.setattr(run_mod, "MT6235Machine", _FakeMachine)
+    monkeypatch.setattr(sys, "argv", ["run.py", "--firmware", str(FW_DIR), "--headless", "--max-steps", "10"])
+    assert run_mod.main() == 0
+    assert captured["kwargs"]["enable_virtual_sim"] is False
+
+    captured.clear()
+    monkeypatch.setattr(
+        sys, "argv", ["run.py", "--firmware", str(FW_DIR), "--headless", "--max-steps", "10", "--virtual-sim"]
+    )
+    assert run_mod.main() == 0
+    assert captured["kwargs"]["enable_virtual_sim"] is True

@@ -17,6 +17,7 @@ from .diagnostics import Diagnostics, format_regs
 from .hle.audio import AudioController, install_audio_hooks
 from .hle.boot_mmu import install_boot_mmu_hooks
 from .hle.hooks import HookManager
+from .hle.ilm import HLE_TRAMPOLINE_BASE, HLE_TRAMPOLINE_SIZE, GuestIlmInjector
 from .hle.storage_fdm5 import VirtualBlockDisk, VirtualNandDisk, install_fdm5_hooks, install_sd_card_hooks
 from .hle.virtual_sim import VirtualSimCard, install_virtual_sim_hooks
 from .mmio.bus import MmioBus
@@ -76,7 +77,7 @@ class MT6235Machine:
         sd_path: str | Path | None = None,
         sd_pack_dir: str | Path | None = None,
         enable_sd: bool = True,
-        enable_virtual_sim: bool = True,
+        enable_virtual_sim: bool = False,
         enable_audio: bool = False,
         trace_mmio: bool = False,
         dump_fb: str | Path | None = None,
@@ -147,11 +148,14 @@ class MT6235Machine:
         self.share_bus.attach(self.uc)
 
         self.cp15 = install_boot_mmu_hooks(self.hooks, self.syms)
+        self.ilm_injector = GuestIlmInjector(self.uc, self.hooks, self.syms)
         install_fdm5_hooks(self.hooks, self.syms, self.disk, enable_sd=(self.sd_disk is not None))
         if self.sd_disk is not None:
             install_sd_card_hooks(self.hooks, self.syms, self.sd_disk, read_guest_file=self.read_guest_file)
         self.virtual_sim: VirtualSimCard | None = (
-            install_virtual_sim_hooks(self.hooks, self.syms) if enable_virtual_sim else None
+            install_virtual_sim_hooks(self.hooks, self.syms, ilm_injector=self.ilm_injector)
+            if enable_virtual_sim
+            else None
         )
         self.audio: AudioController = install_audio_hooks(
             self.hooks,
@@ -301,6 +305,10 @@ class MT6235Machine:
         self._uart_vfifo_buf = ctypes.create_string_buffer(64 * 1024)
         self.uc.mem_map_ptr(0x61000000, 64 * 1024, UC_PROT_ALL, ctypes.addressof(self._uart_vfifo_buf))
 
+        # HLE scratch/trampoline page for injecting Nucleus ILMs from IdleTask
+        self._trampoline_buf = ctypes.create_string_buffer(HLE_TRAMPOLINE_SIZE)
+        self.uc.mem_map_ptr(HLE_TRAMPOLINE_BASE, HLE_TRAMPOLINE_SIZE, UC_PROT_ALL, ctypes.addressof(self._trampoline_buf))
+
     def _load_firmware(self) -> None:
         rom_bytes = (self.firmware_dir / "ROM").read_bytes()
         sec_bytes = (self.firmware_dir / "SECONDARY_ROM").read_bytes()
@@ -392,9 +400,15 @@ class MT6235Machine:
             return True, used
 
         if self._yielded_in_idle:
+            assert self.hooks.pending_resume_pc is not None
+            tramp_pc = self.ilm_injector.maybe_dispatch(self.uc, self.hooks.pending_resume_pc)
+            if tramp_pc is not None:
+                used = 64
+                self.total_steps += used
+                self.pc = tramp_pc
+                return True, used
             used = min(count, 50_000)
             self.total_steps += used
-            assert self.hooks.pending_resume_pc is not None
             self.pc = self.hooks.pending_resume_pc
             if self._rtos_started and not self.cirq.has_pending_irq():
                 self._advance_timers(CTIRQ1_STEP_INTERVAL)
