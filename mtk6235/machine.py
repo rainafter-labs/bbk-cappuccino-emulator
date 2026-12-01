@@ -19,6 +19,7 @@ from .hle.boot_mmu import install_boot_mmu_hooks
 from .hle.camera import CameraController, install_camera_hooks
 from .hle.hooks import HookManager
 from .hle.ilm import HLE_TRAMPOLINE_BASE, HLE_TRAMPOLINE_SIZE, GuestIlmInjector
+from .hle.network import HostNetworkBridge, install_network_hooks
 from .hle.storage_fdm5 import VirtualBlockDisk, VirtualNandDisk, install_fdm5_hooks, install_sd_card_hooks
 from .hle.virtual_sim import VirtualSimCard, install_virtual_sim_hooks
 from .mmio.bus import MmioBus
@@ -82,6 +83,8 @@ class MT6235Machine:
         enable_audio: bool = False,
         enable_camera: bool = True,
         camera_device: str | None = None,
+        enable_net: bool = False,
+        enable_https_proxy: bool = True,
         trace_mmio: bool = False,
         dump_fb: str | Path | None = None,
         on_frame: Callable[[bytes], None] | None = None,
@@ -155,6 +158,8 @@ class MT6235Machine:
         install_fdm5_hooks(self.hooks, self.syms, self.disk, enable_sd=(self.sd_disk is not None))
         if self.sd_disk is not None:
             install_sd_card_hooks(self.hooks, self.syms, self.sd_disk, read_guest_file=self.read_guest_file)
+        if enable_net:
+            enable_virtual_sim = True
         self.virtual_sim: VirtualSimCard | None = (
             install_virtual_sim_hooks(self.hooks, self.syms, ilm_injector=self.ilm_injector)
             if enable_virtual_sim
@@ -173,6 +178,14 @@ class MT6235Machine:
             self.uc,
             camera_device=camera_device,
             enable_camera=enable_camera,
+        )
+        self.network: HostNetworkBridge = install_network_hooks(
+            self.hooks,
+            self.syms,
+            self.uc,
+            self.ilm_injector,
+            enable_net=enable_net,
+            enable_https_proxy=enable_https_proxy,
         )
 
         self.pc = 0x00000000
@@ -345,6 +358,7 @@ class MT6235Machine:
             self.cirq.raise_code(1)
             self.gpt.tick(ticks=5)
             self.camera.on_frame_tick(self.tdma_ticks)
+            self.network.on_frame_tick()
 
     def _is_idle_pc(self, pc: int) -> bool:
         clean = pc & ~1

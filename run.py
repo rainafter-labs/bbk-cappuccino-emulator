@@ -81,6 +81,16 @@ def main() -> int:
         help="Host V4L2 camera device (e.g. /dev/video0) or 'synthetic' (default: /dev/video0 in GUI mode if available)",
     )
     parser.add_argument("--no-camera", action="store_true", help="Disable camera HLE redirection")
+    parser.add_argument(
+        "--net",
+        action="store_true",
+        help="Bridge host network to emulator (auto-enables --virtual-sim)",
+    )
+    parser.add_argument(
+        "--no-https-proxy",
+        action="store_true",
+        help="Disable transparent HTTP->HTTPS forwarding proxy",
+    )
     args = parser.parse_args()
 
     fw_dir = Path(args.firmware)
@@ -96,7 +106,7 @@ def main() -> int:
     else:
         camera_dev = "synthetic"
 
-    enable_vsim = bool(args.virtual_sim and not args.no_sim)
+    enable_vsim = bool((args.virtual_sim or args.net) and not args.no_sim)
     machine = MT6235Machine(
         fw_dir,
         sd_path=args.sd_img,
@@ -106,6 +116,8 @@ def main() -> int:
         enable_audio=(not args.headless) and (not args.no_audio),
         enable_camera=not args.no_camera,
         camera_device=camera_dev,
+        enable_net=args.net,
+        enable_https_proxy=not args.no_https_proxy,
         trace_mmio=args.trace_mmio,
         dump_fb=args.dump_fb,
     )
@@ -133,6 +145,8 @@ def main() -> int:
             print(machine.status_summary())
             return 0 if machine.diag.fatal_error is None else 1
         finally:
+            if getattr(machine, "network", None) is not None:
+                machine.network.shutdown()
             if getattr(machine, "camera", None) is not None:
                 machine.camera.shutdown()
             machine.audio.shutdown()

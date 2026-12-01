@@ -170,6 +170,8 @@ def run_sdl_loop(
 
             clock.tick(60)
     finally:
+        if getattr(machine, "network", None) is not None:
+            machine.network.shutdown()
         machine.camera.shutdown()
         machine.audio.shutdown()
         machine.disk.flush()
