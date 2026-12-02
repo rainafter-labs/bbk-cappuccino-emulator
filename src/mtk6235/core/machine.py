@@ -212,6 +212,14 @@ class MT6235Machine:
             if effective_vsim
             else None
         )
+        self.pc = 0x00000000
+        self.total_steps = 0
+        self.irq_injected_count = 0
+        self.tdma_ticks = 0
+        self._steps_since_tick = 0
+        self._rtos_started = False
+        self._yielded_in_idle = False
+
         effective_audio = bool(cfg.audio.enabled) if cfg.audio.enabled is not None else False
         self.audio: AudioController = install_audio_hooks(
             self.hooks,
@@ -219,6 +227,7 @@ class MT6235Machine:
             self.read_guest_file,
             enable_audio=effective_audio,
             config=cfg.audio,
+            get_ticks=lambda: self.tdma_ticks,
         )
         self.camera: CameraController = install_camera_hooks(
             self.hooks,
@@ -239,14 +248,6 @@ class MT6235Machine:
             enable_https_proxy=cfg.network.https_proxy,
             config=cfg.network,
         )
-
-        self.pc = 0x00000000
-        self.total_steps = 0
-        self.irq_injected_count = 0
-        self.tdma_ticks = 0
-        self._steps_since_tick = 0
-        self._rtos_started = False
-        self._yielded_in_idle = False
 
         self.milestones_hit: list[str] = []
         self._itcm_milestones: list[tuple[str, int, bool]] = []
@@ -521,6 +522,8 @@ class MT6235Machine:
 
         if self._yielded_in_idle:
             assert self.hooks.pending_resume_pc is not None
+            if self.network.enabled:
+                self.network.flush_pending_ilms()
             tramp_pc = self.ilm_injector.maybe_dispatch(self.uc, self.hooks.pending_resume_pc)
             if tramp_pc is not None:
                 used = 64

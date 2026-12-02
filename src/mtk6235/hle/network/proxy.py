@@ -11,7 +11,7 @@ import zlib
 
 from ...config.schema import NetworkConfig
 from ...platform import create_default_ssl_context, is_windows
-from .constants import _DEAD_RELAY_HOSTS
+from .constants import _CMWAP_GATEWAYS, _DEAD_RELAY_HOSTS
 from .transcoder import (
     _XHTML_MP_HEADER,
     ImageTooLargeError,
@@ -28,6 +28,32 @@ _DEFAULT_MAX_HEADER_BYTES = 262_144
 _DEFAULT_MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024
 _DEFAULT_MAX_RESPONSE_BODY_BYTES = 16 * 1024 * 1024
 _DEFAULT_MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024
+_MAX_HTTPS_HOST_CACHE = 1024
+_MAX_SINGLE_COOKIE_BYTES = 512
+_MAX_TOTAL_COOKIE_BYTES = 1024
+_MAX_PASSTHROUGH_HEADER_BYTES = 256
+_PASSTHROUGH_RESPONSE_HEADERS = frozenset(
+    {
+        "date",
+        "server",
+        "location",
+        "cache-control",
+        "expires",
+        "last-modified",
+        "www-authenticate",
+    }
+)
+
+
+def _is_ip_literal(host: str) -> bool:
+    clean = host.strip().strip("[]")
+    if not clean:
+        return False
+    try:
+        ipaddress.ip_address(clean)
+        return True
+    except ValueError:
+        return False
 
 
 class _HttpProxyError(Exception):
@@ -266,6 +292,10 @@ class HttpForwardingProxy:
             if dead_relay_hosts is not None
             else ({h.lower() for h in cfg.dead_relay_hosts} or set(_DEAD_RELAY_HOSTS))
         )
+        gateways = cfg.cmwap_gateways if cfg.cmwap_gateways else _CMWAP_GATEWAYS
+        self.cmwap_hosts: set[str] = {str(ip).strip().lower() for ip, _port in gateways}
+        self._https_hosts_lock = threading.Lock()
+        self._https_hosts: set[tuple[str, int]] = set()
 
         self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         if is_windows():
@@ -316,7 +346,7 @@ class HttpForwardingProxy:
                 self._handle_connect(client, target)
                 return
 
-            url = self._resolve_target_url(target, headers)
+            url = self._resolve_target_url(target, headers, self.cmwap_hosts)
             if not url:
                 client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
                 return
@@ -347,11 +377,21 @@ class HttpForwardingProxy:
                 pass
 
     @staticmethod
-    def _resolve_target_url(target: str, headers: dict[str, str]) -> str | None:
+    def _resolve_target_url(
+        target: str,
+        headers: dict[str, str],
+        cmwap_hosts: set[str] | frozenset[str] = frozenset({"10.0.0.172", "10.0.0.200"}),
+    ) -> str | None:
+        low_hdrs = {k.lower(): v.strip() for k, v in headers.items()}
         lower = target.lower()
         if lower.startswith(("http://", "https://")):
+            u = urllib.parse.urlsplit(target)
+            if (u.hostname or "").lower() in cmwap_hosts:
+                xoh = low_hdrs.get("x-online-host", "")
+                xoh_host = xoh.split(":", 1)[0].strip("[]").lower()
+                if xoh and xoh_host not in cmwap_hosts:
+                    return urllib.parse.urlunsplit(("http", xoh, u.path or "/", u.query, u.fragment))
             return target
-        low_hdrs = {k.lower(): v for k, v in headers.items()}
         host = low_hdrs.get("x-online-host") or low_hdrs.get("host")
         if not host:
             return None
@@ -399,7 +439,7 @@ class HttpForwardingProxy:
         t2.join()
 
     @staticmethod
-    def _upgrade_http_to_https(url: str) -> str | None:
+    def _replace_scheme_https(url: str) -> str | None:
         u = urllib.parse.urlsplit(url)
         if u.scheme.lower() != "http" or not u.hostname:
             return None
@@ -409,6 +449,41 @@ class HttpForwardingProxy:
         else:
             netloc = host_fmt
         return urllib.parse.urlunsplit(("https", netloc, u.path or "/", u.query, u.fragment))
+
+    @classmethod
+    def _upgrade_http_to_https(cls, url: str) -> str | None:
+        u = urllib.parse.urlsplit(url)
+        if u.scheme.lower() != "http" or not u.hostname or _is_ip_literal(u.hostname):
+            return None
+        return cls._replace_scheme_https(url)
+
+    @staticmethod
+    def _host_cache_key(url: str) -> tuple[str, int] | None:
+        u = urllib.parse.urlsplit(url)
+        if not u.hostname:
+            return None
+        port = u.port or (443 if u.scheme.lower() == "https" else 80)
+        return u.hostname.lower(), port
+
+    def _remember_https_host(self, key: tuple[str, int] | None) -> None:
+        if key is None:
+            return
+        with self._https_hosts_lock:
+            if len(self._https_hosts) >= _MAX_HTTPS_HOST_CACHE:
+                self._https_hosts.clear()
+            self._https_hosts.add(key)
+
+    def _forget_https_host(self, key: tuple[str, int] | None) -> None:
+        if key is None:
+            return
+        with self._https_hosts_lock:
+            self._https_hosts.discard(key)
+
+    def _is_cached_https_host(self, key: tuple[str, int] | None) -> bool:
+        if key is None:
+            return False
+        with self._https_hosts_lock:
+            return key in self._https_hosts
 
     def _read_bounded_response(self, resp: http.client.HTTPResponse) -> bytes:
         cl_hdr = resp.getheader("Content-Length")
@@ -475,7 +550,7 @@ class HttpForwardingProxy:
         if ua_override is not None:
             out_headers["User-Agent"] = ua_override
         out_headers["Host"] = u.netloc
-        out_headers["Accept-Encoding"] = "identity"
+        out_headers["Accept-Encoding"] = "gzip, deflate"
         out_headers["Connection"] = "close"
         if body:
             out_headers["Content-Length"] = str(len(body))
@@ -494,6 +569,38 @@ class HttpForwardingProxy:
         finally:
             conn.close()
 
+    @staticmethod
+    def _filter_response_headers(
+        resp_headers: list[tuple[str, str]],
+    ) -> tuple[str, str, list[tuple[str, str]]]:
+        """Keep compact HTTP headers safe for 2009 feature-phone browsers and drop bloat/tracking."""
+        content_enc = ""
+        content_type = ""
+        filtered: list[tuple[str, str]] = []
+        cookie_bytes = 0
+        for k, v in resp_headers:
+            kl = k.lower()
+            if kl == "content-encoding":
+                content_enc = v
+                continue
+            if kl == "content-type":
+                content_type = v
+                continue
+            if kl == "set-cookie":
+                entry_len = len(k) + len(v) + 4
+                if len(v) <= _MAX_SINGLE_COOKIE_BYTES and (cookie_bytes + entry_len) <= _MAX_TOTAL_COOKIE_BYTES:
+                    filtered.append((k, v))
+                    cookie_bytes += entry_len
+                continue
+            if kl not in _PASSTHROUGH_RESPONSE_HEADERS:
+                continue
+            if kl == "location" and v.lower().startswith("https://"):
+                v = "http://" + v[8:]
+            if kl != "location" and len(v) > _MAX_PASSTHROUGH_HEADER_BYTES:
+                continue
+            filtered.append((k, v))
+        return content_enc, content_type, filtered
+
     def _fetch_with_redirects(self, method: str, url: str, headers: dict[str, str], body: bytes) -> bytes:
         cur_method = method
         cur_url = url
@@ -505,6 +612,15 @@ class HttpForwardingProxy:
         resp_body = b""
 
         for _ in range(6):
+            orig_url = cur_url
+            orig_key = self._host_cache_key(orig_url)
+            used_cached_https = False
+            if cur_url.lower().startswith("http://") and self._is_cached_https_host(orig_key):
+                cached_https = self._replace_scheme_https(cur_url)
+                if cached_https:
+                    cur_url = cached_https
+                    used_cached_https = True
+
             host_now = urllib.parse.urlsplit(cur_url).hostname or ""
             external = not _is_local_host(host_now)
             try:
@@ -514,7 +630,13 @@ class HttpForwardingProxy:
             except _HttpProxyError:
                 raise
             except (OSError, http.client.HTTPException, TimeoutError):
-                if external:
+                if used_cached_https:
+                    self._forget_https_host(orig_key)
+                    cur_url = orig_url
+                    status, reason, resp_headers, resp_body = self._fetch_once(
+                        cur_method, cur_url, headers, cur_body, ua_override=ua_override
+                    )
+                elif external:
                     https_url = self._upgrade_http_to_https(cur_url)
                     if https_url:
                         cur_url = https_url
@@ -522,6 +644,7 @@ class HttpForwardingProxy:
                         status, reason, resp_headers, resp_body = self._fetch_once(
                             cur_method, cur_url, headers, cur_body, ua_override=ua_override
                         )
+                        self._remember_https_host(orig_key)
                     else:
                         raise
                 else:
@@ -535,6 +658,8 @@ class HttpForwardingProxy:
                     status, reason, resp_headers, resp_body = self._fetch_once(
                         cur_method, cur_url, headers, cur_body, ua_override=ua_override
                     )
+                    if status < 400:
+                        self._remember_https_host(orig_key)
             if external and status in (403, 406, 429, 503) and ua_override is None:
                 ua_override = _MODERN_MOBILE_UA
                 status, reason, resp_headers, resp_body = self._fetch_once(
@@ -544,39 +669,23 @@ class HttpForwardingProxy:
             if status in (301, 302, 303, 307, 308):
                 loc = next((v for k, v in resp_headers if k.lower() == "location"), None)
                 if loc:
-                    cur_url = urllib.parse.urljoin(cur_url, loc)
+                    next_url = urllib.parse.urljoin(cur_url, loc)
+                    cur_u = urllib.parse.urlsplit(cur_url)
+                    nxt_u = urllib.parse.urlsplit(next_url)
+                    if (
+                        cur_u.scheme.lower() == "http"
+                        and nxt_u.scheme.lower() == "https"
+                        and (nxt_u.hostname or "").lower() == (cur_u.hostname or "").lower()
+                    ):
+                        self._remember_https_host(orig_key)
+                    cur_url = next_url
                     if status in (301, 302, 303) and cur_method != "HEAD":
                         cur_method = "GET"
                         cur_body = b""
                     continue
             break
 
-        content_enc = ""
-        content_type = ""
-        filtered_headers: list[tuple[str, str]] = []
-        for k, v in resp_headers:
-            kl = k.lower()
-            if kl == "content-encoding":
-                content_enc = v
-                continue
-            if kl == "content-type":
-                content_type = v
-                continue
-            if kl in (
-                "transfer-encoding",
-                "content-length",
-                "connection",
-                "keep-alive",
-                "strict-transport-security",
-                "public-key-pins",
-                "content-security-policy",
-                "x-frame-options",
-                "alt-svc",
-            ):
-                continue
-            if kl == "location" and v.lower().startswith("https://"):
-                v = "http://" + v[8:]
-            filtered_headers.append((k, v))
+        content_enc, content_type, filtered_headers = self._filter_response_headers(resp_headers)
 
         resp_body = _decompress_body(
             resp_body, content_enc, max_decompressed_bytes=self.max_decompressed_bytes

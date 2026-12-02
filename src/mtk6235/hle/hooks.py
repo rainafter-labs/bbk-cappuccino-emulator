@@ -189,6 +189,8 @@ class HookManager:
             # Restarting at raw LR (bit 0 preserved) cleanly updates CPSR.T and returns.
             self.pending_resume_pc = uc.reg_read(UC_ARM_REG_LR)
             uc.emu_stop()
+        elif self.pending_resume_pc is not None:
+            uc.emu_stop()
 
     def complete_step_over(self) -> int:
         """Restore the original instruction for one single step, then re-arm BKPT."""

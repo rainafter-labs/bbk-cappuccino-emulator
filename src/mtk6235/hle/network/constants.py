@@ -57,4 +57,4 @@ _VIRTUAL_LOCAL_IP = bytes((10, 0, 2, 15))
 _VIRTUAL_DNS_PRI = bytes((8, 8, 8, 8))
 _VIRTUAL_DNS_SEC = bytes((8, 8, 4, 4))
 _CMWAP_GATEWAYS = {("10.0.0.172", 80), ("10.0.0.200", 80)}
-_DEAD_RELAY_HOSTS = {"mttbro.3g.qq.com", "mtt.3g.qq.com"}
+_DEAD_RELAY_HOSTS = {"mttbro.3g.qq.com", "mtt.3g.qq.com", "117.135.128.161"}

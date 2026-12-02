@@ -92,6 +92,7 @@ class GuestIlmInjector:
         cpsr = uc.reg_read(UC_ARM_REG_CPSR)
         uc.reg_write(UC_ARM_REG_CPSR, (cpsr & ~0xF8000000) | (self._saved_nzcvq & 0xF8000000))
         self.hooks.pending_resume_pc = self._idle_yield_pc | 1
+        uc.emu_stop()
 
     def enqueue(
         self,

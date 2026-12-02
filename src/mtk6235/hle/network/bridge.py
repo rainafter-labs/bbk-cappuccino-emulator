@@ -285,7 +285,7 @@ class HostNetworkBridge:
                 if vsock.closed or self._shutting_down:
                     break
                 try:
-                    chunk = sock.recv(4096)
+                    chunk = sock.recv(16384)
                 except OSError:
                     with vsock.lock:
                         vsock.eof = True
@@ -580,11 +580,22 @@ class HostNetworkBridge:
                 return SOC_ERROR
         return SOC_SUCCESS
 
+    def flush_pending_ilms(self) -> None:
+        if not self.enabled or self._shutting_down:
+            return
+        with self._lock:
+            if not self._pending_ilms:
+                return
+            batch = list(self._pending_ilms)
+            self._pending_ilms.clear()
+        for src, dst, sap, msg_id, payload in batch:
+            self.ilm_injector.enqueue(src, dst, sap, msg_id, payload)
+
     def on_frame_tick(self) -> None:
         if not self.enabled or self._shutting_down:
             return
         self._tick_count += 1
-        if self._tick_count % 15 == 0:
+        if self._tick_count % 5 == 0:
             with self._lock:
                 socks = list(self._sockets.values())
             for vsock in socks:
@@ -595,17 +606,13 @@ class HostNetworkBridge:
                         not vsock.closed
                         and has_data
                         and (vsock.async_events & SOC_READ)
-                        and (self._tick_count - vsock.last_read_notify_tick) >= 15
+                        and (self._tick_count - vsock.last_read_notify_tick) >= 5
                     ):
                         vsock.last_read_notify_tick = self._tick_count
                         should_renotify = True
                 if should_renotify:
                     self._notify_socket(vsock, SOC_READ, result=1, error_cause=0)
-        with self._lock:
-            batch = list(self._pending_ilms)
-            self._pending_ilms.clear()
-        for src, dst, sap, msg_id, payload in batch:
-            self.ilm_injector.enqueue(src, dst, sap, msg_id, payload)
+        self.flush_pending_ilms()
 
     def shutdown(self) -> None:
         self._shutting_down = True

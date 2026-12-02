@@ -879,3 +879,159 @@ def test_proxy_request_response_decompress_and_image_size_limits() -> None:
         proxy.shutdown()
         srv.shutdown()
         srv.server_close()
+
+
+def test_guest_ilm_injector_done_stops_unicorn_without_bkpt_spin() -> None:
+    from unicorn import UC_PROT_ALL
+    from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_SP
+    from mtk6235.hle.ilm import _DONE_BKPT_ADDR, HLE_TRAMPOLINE_BASE, HLE_TRAMPOLINE_SIZE, GuestIlmInjector
+
+    uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+    uc.mem_map(0x00000000, 0x00100000, UC_PROT_ALL)
+    uc.mem_map(0x50100000, 0x00010000, UC_PROT_ALL)
+    uc.mem_map(HLE_TRAMPOLINE_BASE, HLE_TRAMPOLINE_SIZE, UC_PROT_ALL)
+    hooks = HookManager(uc)
+
+    # Minimal Thumb-1 stubs returning immediately (`bx lr` = 0x4770)
+    for addr in (0x1000, 0x1010, 0x1020):
+        uc.mem_write(addr, b"\x70\x47")
+    syms = SymbolTable(
+        [
+            Symbol(0x1000, "T", "construct_int_local_para"),
+            Symbol(0x1010, "T", "allocate_ilm"),
+            Symbol(0x1020, "T", "msg_send_ext_queue"),
+        ]
+    )
+    injector = GuestIlmInjector(uc, hooks, syms)
+    injector.enqueue(78, 120, 90, 0x1882, b"\x01\x02\x03\x04")
+
+    uc.reg_write(UC_ARM_REG_SP, 0x00080000)
+    uc.reg_write(UC_ARM_REG_LR, 0x00002001)
+    tramp_pc = injector.maybe_dispatch(uc, 0x00003000)
+    assert tramp_pc == (HLE_TRAMPOLINE_BASE | 1)
+
+    uc.emu_start(tramp_pc, 0xFFFFFFFE, count=5000)
+    assert hooks.hit_counts.get("GuestIlmInjector.done") == 1
+    assert injector.in_flight is False
+    assert hooks.pending_resume_pc == 0x00003001
+    assert (uc.reg_read(UC_ARM_REG_PC) & ~1) == _DONE_BKPT_ADDR
+
+
+def test_proxy_cmwap_gateway_absolute_url_dead_ip_and_header_sanitization() -> None:
+    captured_ae: list[str] = []
+    gz_html = gzip.compress(b"<html><head><title>Sohu</title></head><body><p>News</p></body></html>")
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            captured_ae.append(self.headers.get("Accept-Encoding", ""))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Set-Cookie", "sid=ok; Path=/")
+            self.send_header("Set-Cookie", "H_WISE_SIDS=" + ("123456_" * 200) + "; Path=/")
+            self.send_header("X-Trace-Dump", "Z" * 1024)
+            self.send_header("Content-Length", str(len(gz_html)))
+            self.end_headers()
+            self.wfile.write(gz_html)
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    proxy = HttpForwardingProxy(timeout=3.0)
+    try:
+        # 1. CMWAP absolute gateway URL (`http://10.0.0.172/...`) must honor `X-Online-Host`
+        with socket.create_connection((proxy.host, proxy.port), timeout=5.0) as s:
+            s.sendall(
+                f"GET http://10.0.0.172/news?id=1 HTTP/1.1\r\n"
+                f"Host: 10.0.0.172\r\n"
+                f"X-Online-Host: 127.0.0.1:{port}\r\n"
+                f"Connection: close\r\n\r\n".encode("ascii")
+            )
+            resp = _recv_all(s)
+        head, _, body = resp.partition(b"\r\n\r\n")
+        assert b"200 OK" in head
+        assert b"News" in body
+        assert captured_ae and "gzip" in captured_ae[0].lower()
+        assert b"sid=ok" in head
+        assert b"H_WISE_SIDS=" not in head
+        assert b"X-Trace-Dump" not in head
+
+        # 2. Dead QQ relay IP `117.135.128.161` must fast-fail with 502 without waiting for timeout
+        t0 = time.monotonic()
+        with socket.create_connection((proxy.host, proxy.port), timeout=3.0) as s:
+            s.sendall(b"POST http://117.135.128.161:12000/ HTTP/1.1\r\nHost: 117.135.128.161:12000\r\nContent-Length: 0\r\n\r\n")
+            dead_resp = _recv_all(s)
+        assert (time.monotonic() - t0) < 1.0
+        assert b"502 Bad Gateway" in dead_resp and b"117.135.128.161" in dead_resp
+
+        # 3. Literal IP URLs must not blindly upgrade http:// -> https://
+        assert proxy._upgrade_http_to_https("http://93.184.216.34:8080/test") is None
+        assert proxy._upgrade_http_to_https("http://m.sohu.com/news") == "https://m.sohu.com/news"
+    finally:
+        proxy.shutdown()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_proxy_https_upgrade_cache_skips_repeat_http_probe(tmp_path: Path) -> None:
+    key_pem = tmp_path / "key.pem"
+    cert_pem = tmp_path / "cert.pem"
+    _generate_self_signed_localhost_cert(key_pem, cert_pem)
+
+    class _TlsHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = f"<html><body>{self.path}</body></html>".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    tls_srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _TlsHandler)
+    srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    srv_ctx.load_cert_chain(certfile=str(cert_pem), keyfile=str(key_pem))
+    tls_srv.socket = srv_ctx.wrap_socket(tls_srv.socket, server_side=True)
+    tls_port = tls_srv.server_address[1]
+    threading.Thread(target=tls_srv.serve_forever, daemon=True).start()
+
+    seen_schemes: list[str] = []
+    cli_ctx = ssl.create_default_context(cafile=str(cert_pem))
+    proxy = HttpForwardingProxy(timeout=3.0, ssl_context=cli_ctx)
+    orig_fetch_once = proxy._fetch_once
+
+    def _spy_fetch(method: str, url: str, headers: dict[str, str], body: bytes, *, ua_override: str | None = None):
+        seen_schemes.append(url.split("://", 1)[0])
+        if url.startswith("http://"):
+            return 301, "Moved Permanently", [("Location", f"https://127.0.0.1:{tls_port}/p1")], b""
+        return orig_fetch_once(method, url, headers, body, ua_override=ua_override)
+
+    proxy._fetch_once = _spy_fetch  # type: ignore[method-assign]
+    try:
+        # First request: http -> 301 -> https, populates cache for (127.0.0.1, tls_port)
+        with socket.create_connection((proxy.host, proxy.port), timeout=5.0) as s:
+            s.sendall(
+                f"GET http://127.0.0.1:{tls_port}/p1 HTTP/1.1\r\nHost: 127.0.0.1:{tls_port}\r\n\r\n".encode("ascii")
+            )
+            r1 = _recv_all(s)
+        assert b"200 OK" in r1 and b"/p1" in r1
+        assert seen_schemes == ["http", "https"]
+
+        seen_schemes.clear()
+        # Second request to same host:port starts directly with https
+        with socket.create_connection((proxy.host, proxy.port), timeout=5.0) as s:
+            s.sendall(
+                f"GET http://127.0.0.1:{tls_port}/p2 HTTP/1.1\r\nHost: 127.0.0.1:{tls_port}\r\n\r\n".encode("ascii")
+            )
+            r2 = _recv_all(s)
+        assert b"200 OK" in r2 and b"/p2" in r2
+        assert seen_schemes == ["https"]
+    finally:
+        proxy.shutdown()
+        tls_srv.shutdown()
+        tls_srv.server_close()

@@ -113,7 +113,7 @@ class NetworkConfig:
     max_image_pixels: int = 16_000_000
     max_html_body_bytes: int = 40_000
     max_image_dim: int = 220
-    dead_relay_hosts: tuple[str, ...] = ("mttbro.3g.qq.com", "mtt.3g.qq.com")
+    dead_relay_hosts: tuple[str, ...] = ("mttbro.3g.qq.com", "mtt.3g.qq.com", "117.135.128.161")
     cmwap_gateways: tuple[tuple[str, int], ...] = (("10.0.0.172", 80), ("10.0.0.200", 80))
     virtual_local_ip: str = "10.0.2.15"
     virtual_dns_primary: str = "8.8.8.8"
