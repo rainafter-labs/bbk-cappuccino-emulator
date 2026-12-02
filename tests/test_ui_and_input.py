@@ -752,3 +752,36 @@ def test_virtual_sim_disabled_by_default(tmp_path: Path, monkeypatch, firmware_d
     )
     assert run_mod.main() == 0
     assert captured["kwargs"]["enable_virtual_sim"] is True
+
+
+def test_audio_controller_tracks_emulated_media_progress() -> None:
+    ticks = [100]
+    ctrl = AudioController(
+        read_guest_file=lambda _p: b"ID3...",
+        enable_audio=False,
+        get_ticks=lambda: ticks[0],
+    )
+
+    assert ctrl.get_media_progress_ms() == 0
+
+    ctrl.play_media_file(r"E:\我的音乐\song.mp3", start_offset=1000)
+    ticks[0] += 1000
+    assert 5500 <= ctrl.get_media_progress_ms() <= 5700
+
+    ctrl.pause_media()
+    paused_ms = ctrl.get_media_progress_ms()
+    ticks[0] += 500
+    assert ctrl.get_media_progress_ms() == paused_ms
+
+    ctrl.resume_media()
+    ticks[0] += 500
+    resumed_ms = ctrl.get_media_progress_ms()
+    assert 7800 <= resumed_ms <= 8100
+
+    ctrl.set_media_progress_ms(30_000)
+    assert ctrl.get_media_progress_ms() == 30_000
+    ticks[0] += 217
+    assert 30_950 <= ctrl.get_media_progress_ms() <= 31_050
+
+    ctrl.stop_media()
+    assert ctrl.get_media_progress_ms() == 0

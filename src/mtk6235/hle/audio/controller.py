@@ -23,6 +23,8 @@ _CH_SFX0 = 5
 _CH_SFX1 = 6
 _CH_SND = 7
 
+_TDMA_TICK_MS = 60_000.0 / 13_000.0
+
 # L1SP_Tones entry size in ARM C (uint16 freq1, freq2, on_ms, off_ms; int8 next_tone; pad)
 _TONE_ENTRY_FMT = "<HHHHbB"
 _TONE_ENTRY_SIZE = 10
@@ -51,9 +53,11 @@ class AudioController:
         *,
         enable_audio: bool = False,
         config: AudioConfig | None = None,
+        get_ticks: Callable[[], int] | None = None,
     ) -> None:
         cfg = config or AudioConfig()
         self._read_guest_file = read_guest_file
+        self._get_ticks = get_ticks
         self.backend = HostAudioBackend(
             enabled=enable_audio,
             sample_rate=cfg.sample_rate,
@@ -68,10 +72,31 @@ class AudioController:
         self.events: list[str] = []
         self._last_media_sig: tuple[bytes, int, int] | None = None
         self._last_media_ts: float = 0.0
+        self._media_active: bool = False
+        self._media_paused: bool = False
+        self._media_base_ms: int = 0
+        self._media_start_tick: int = 0
         self._pending_mma_open: list[tuple[bytes, int]] = []
         self._mma_handles: dict[int, tuple[bytes, int]] = {}
         self._mma_channels: dict[int, int] = {}
         self._sfx_toggle: int = 0
+
+    def _current_tick(self) -> int:
+        return int(self._get_ticks()) if self._get_ticks is not None else 0
+
+    def get_media_progress_ms(self) -> int:
+        """Return current emulated media playback position in milliseconds."""
+        if not self._media_active:
+            return 0
+        if self._media_paused or self._get_ticks is None:
+            return max(0, self._media_base_ms)
+        elapsed_ticks = max(0, self._current_tick() - self._media_start_tick)
+        return max(0, self._media_base_ms + int(round(elapsed_ticks * _TDMA_TICK_MS)))
+
+    def set_media_progress_ms(self, progress_ms: int) -> None:
+        """Seek/update emulated media playback position while preserving pause state."""
+        self._media_base_ms = max(0, int(progress_ms))
+        self._media_start_tick = self._current_tick()
 
     def _play_dedup_media(self, raw: bytes, *, start_ms: int = 0, end_ms: int = 0, loops: int = 0) -> None:
         if not self.backend.enabled or not raw:
@@ -138,15 +163,19 @@ class AudioController:
         loop: bool | None = None,
     ) -> None:
         self.events.append(f"MEDIA_PlayFile({guest_path},{start_offset},{end_offset})")
+        start_ms = max(0, int(start_offset))
+        end_ms = max(0, int(end_offset))
+        if end_ms > 0 and end_ms <= start_ms:
+            end_ms = 0
+        self._media_active = True
+        self._media_paused = False
+        self._media_base_ms = start_ms
+        self._media_start_tick = self._current_tick()
         if not self.backend.enabled or self._read_guest_file is None:
             return
         raw = self._read_guest_file(guest_path)
         if not raw:
             return
-        start_ms = max(0, int(start_offset))
-        end_ms = max(0, int(end_offset))
-        if end_ms > 0 and end_ms <= start_ms:
-            end_ms = 0
         effective_loops = (-1 if loop else 0) if loop is not None else loops
         self._play_dedup_media(raw, start_ms=start_ms, end_ms=end_ms, loops=effective_loops)
 
@@ -157,15 +186,25 @@ class AudioController:
 
     def pause_media(self) -> None:
         self.events.append("MEDIA_Pause")
+        if self._media_active and not self._media_paused:
+            self._media_base_ms = self.get_media_progress_ms()
+            self._media_paused = True
         self.backend.pause_channel(_CH_MEDIA)
 
     def resume_media(self) -> None:
         self.events.append("MEDIA_Resume")
+        if self._media_active and self._media_paused:
+            self._media_start_tick = self._current_tick()
+            self._media_paused = False
         self.backend.unpause_channel(_CH_MEDIA)
 
     def stop_media(self, *, stop_all: bool = False) -> None:
         self.events.append("MEDIA_StopAll" if stop_all else "MEDIA_Stop")
         self._last_media_sig = None
+        self._media_active = False
+        self._media_paused = False
+        self._media_base_ms = 0
+        self._media_start_tick = 0
         self.backend.stop_channel(_CH_MEDIA)
         if stop_all:
             self.backend.stop_channel(_CH_KEYTONE)
@@ -316,9 +355,15 @@ def install_audio_hooks(
     *,
     enable_audio: bool = False,
     config: AudioConfig | None = None,
+    get_ticks: Callable[[], int] | None = None,
 ) -> AudioController:
     """Install HLE KeyTone/Tone traps and passthrough media/MMA/video audio observers."""
-    ctrl = AudioController(read_guest_file, enable_audio=enable_audio, config=config)
+    ctrl = AudioController(
+        read_guest_file,
+        enable_audio=enable_audio,
+        config=config,
+        get_ticks=get_ticks,
+    )
 
     def _reg_hle(name: str, cb) -> None:
         sym = syms.get_symbol(name)
@@ -405,6 +450,22 @@ def install_audio_hooks(
     _reg_pass("mdi_audio_stop_all", lambda _uc, _a: ctrl.stop_media(stop_all=True))
     _reg_pass("mdi_audio_pause", lambda _uc, _a: ctrl.pause_media())
     _reg_pass("mdi_audio_resume", lambda _uc, _a: ctrl.resume_media())
+
+    def _on_get_progress_time(uc: Uc, _a: int) -> int:
+        _src_mod, out_ptr, *_ = hooks.read_args4(uc)
+        if out_ptr != 0:
+            try:
+                uc.mem_write(out_ptr, struct.pack("<I", ctrl.get_media_progress_ms() & 0xFFFFFFFF))
+            except Exception:
+                pass
+        return 0
+
+    def _on_set_progress_time(uc: Uc, _a: int) -> None:
+        _src_mod, progress_ms, *_ = hooks.read_args4(uc)
+        ctrl.set_media_progress_ms(progress_ms)
+
+    _reg_hle("media_aud_get_progress_time", _on_get_progress_time)
+    _reg_pass("media_aud_set_progress_time", _on_set_progress_time)
 
     def _on_mma_open_string(uc: Uc, _a: int) -> None:
         ptr, length, _mdi_type, repeats = hooks.read_args4(uc)
