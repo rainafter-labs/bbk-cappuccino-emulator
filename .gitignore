@@ -12,3 +12,4 @@ emulator.toml
 out_frames*/
 *.img
 *.png
+!docs/assets/*.png
