@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import gzip
+import html
+import html.parser
 import http.client
+import io
 import ipaddress
 import re
 import socket
@@ -14,7 +17,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import struct
-from unicorn.arm_const import UC_ARM_REG_SP
+from PIL import Image
+from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_SP
 
 from ..symbols import SymbolTable
 from .hooks import HookManager
@@ -85,6 +89,375 @@ _RE_HTML_HTTPS_ATTR = re.compile(
     rb"""((?:href|src|action)\s*=\s*["']?)https://""",
     re.IGNORECASE,
 )
+_RE_CT_CHARSET = re.compile(r"""charset\s*=\s*["']?([A-Za-z0-9._-]+)""", re.IGNORECASE)
+_RE_META_CHARSET = re.compile(
+    r"""<meta[^>]+charset\s*=\s*["']?([A-Za-z0-9._-]+)""",
+    re.IGNORECASE,
+)
+
+_DEAD_RELAY_HOSTS = {"mttbro.3g.qq.com", "mtt.3g.qq.com"}
+_MODERN_MOBILE_UA = (
+    "Mozilla/5.0 (Linux; Android 10; Mobile) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+)
+
+_XHTML_MP_HEADER = (
+    '<?xml version="1.0" encoding="utf-8"?>\n'
+    '<!DOCTYPE html PUBLIC "-//WAPFORUM//DTD XHTML Mobile 1.0//EN" '
+    '"http://www.wapforum.org/DTD/xhtml-mobile10.dtd">\n'
+    '<html xmlns="http://www.w3.org/1999/xhtml">\n'
+)
+_SKIP_TAGS = {
+    "script",
+    "style",
+    "noscript",
+    "svg",
+    "canvas",
+    "iframe",
+    "template",
+    "video",
+    "audio",
+    "object",
+    "embed",
+}
+_VOID_TAGS = {"br", "hr", "img", "input"}
+_ALLOWED_TAGS = {
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "p",
+    "div",
+    "br",
+    "hr",
+    "a",
+    "img",
+    "form",
+    "input",
+    "select",
+    "option",
+    "button",
+    "ul",
+    "ol",
+    "li",
+    "table",
+    "tr",
+    "td",
+    "th",
+    "b",
+    "strong",
+    "i",
+    "em",
+    "span",
+}
+_ALLOWED_ATTRS: dict[str, set[str]] = {
+    "a": {"href"},
+    "img": {"src", "alt"},
+    "form": {"action", "method"},
+    "input": {"type", "name", "value", "size"},
+    "select": {"name"},
+    "option": {"value"},
+    "button": {"name"},
+}
+
+
+def _normalize_charset(name: str) -> str:
+    low = name.strip().lower()
+    if low in ("gb2312", "gbk", "x-gbk", "cp936"):
+        return "gb18030"
+    if low in ("utf8", "utf-8"):
+        return "utf-8"
+    return low
+
+
+def _decode_html_bytes(raw: bytes, content_type: str) -> str:
+    """Decode raw HTML/XHTML bytes honoring HTTP/meta charset or UTF-8/GB18030 fallbacks."""
+    m = _RE_CT_CHARSET.search(content_type)
+    candidates: list[str] = []
+    if m:
+        candidates.append(_normalize_charset(m.group(1)))
+    sniff = raw[:2048].decode("ascii", errors="ignore")
+    mm = _RE_META_CHARSET.search(sniff)
+    if mm:
+        cs = _normalize_charset(mm.group(1))
+        if cs not in candidates:
+            candidates.append(cs)
+    for fallback in ("utf-8", "gb18030"):
+        if fallback not in candidates:
+            candidates.append(fallback)
+
+    for enc in candidates:
+        try:
+            return raw.decode(enc, errors="strict")
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return raw.decode(candidates[0], errors="replace")
+
+
+def _sanitize_url_attr(val: str, base_url: str) -> str | None:
+    """Resolve relative/protocol URLs and downgrade https:// -> http:// for 2009 browsers."""
+    clean = val.strip()
+    if not clean:
+        return None
+    low = clean.lower()
+    if low.startswith(("javascript:", "vbscript:", "data:")):
+        return None
+    if base_url:
+        try:
+            clean = urllib.parse.urljoin(base_url, clean)
+        except ValueError:
+            pass
+    elif clean.startswith("//"):
+        clean = "http:" + clean
+    if clean.lower().startswith("https://"):
+        clean = "http://" + clean[8:]
+    return clean
+
+
+class _FeaturePhoneHtmlTranscoder(html.parser.HTMLParser):
+    """Stream HTML5 into compact, well-formed XHTML Mobile 1.0 safe for 2009 feature-phone browsers."""
+
+    MAX_BODY_BYTES = 40_000
+    MAX_IMAGES = 12
+
+    def __init__(self, base_url: str = "") -> None:
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self._skip_depth = 0
+        self._in_head = False
+        self._in_title = False
+        self._title_parts: list[str] = []
+        self._body_chunks: list[str] = []
+        self._body_bytes = 0
+        self._open_tags: list[str] = []
+        self._img_count = 0
+        self._budget_full = False
+
+    def _emit_raw(self, text: str) -> bool:
+        b = len(text.encode("utf-8"))
+        if self._body_bytes + b > self.MAX_BODY_BYTES:
+            self._budget_full = True
+            return False
+        self._body_chunks.append(text)
+        self._body_bytes += b
+        return True
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tl = tag.lower()
+        if self._skip_depth > 0:
+            if tl in _SKIP_TAGS:
+                self._skip_depth += 1
+            return
+        if tl in _SKIP_TAGS:
+            self._skip_depth = 1
+            return
+        if tl == "head":
+            self._in_head = True
+            return
+        if tl == "body":
+            self._in_head = False
+            return
+        if tl == "title":
+            self._in_title = True
+            return
+        if self._budget_full or tl not in _ALLOWED_TAGS:
+            return
+        if tl == "img":
+            if self._img_count >= self.MAX_IMAGES:
+                return
+            self._img_count += 1
+
+        allowed = _ALLOWED_ATTRS.get(tl, set())
+        attr_parts: list[str] = []
+        seen_type = False
+        for k, v in attrs:
+            kl = k.lower()
+            if kl not in allowed:
+                continue
+            val = v or ""
+            if kl in ("href", "src", "action"):
+                resolved = _sanitize_url_attr(val, self.base_url)
+                if resolved is None:
+                    if tl == "img":
+                        self._img_count -= 1
+                        return
+                    if kl == "href":
+                        resolved = "#"
+                    else:
+                        continue
+                val = resolved
+            if tl == "input" and kl == "type":
+                seen_type = True
+            attr_parts.append(f' {kl}="{html.escape(val, quote=True)}"')
+        if tl == "input" and not seen_type:
+            attr_parts.append(' type="text"')
+
+        attr_str = "".join(attr_parts)
+        if tl in _VOID_TAGS:
+            self._emit_raw(f"<{tl}{attr_str} />")
+        else:
+            if self._emit_raw(f"<{tl}{attr_str}>"):
+                self._open_tags.append(tl)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tl = tag.lower()
+        if tl in _VOID_TAGS:
+            self.handle_starttag(tl, attrs)
+        else:
+            self.handle_starttag(tl, attrs)
+            self.handle_endtag(tl)
+
+    def handle_endtag(self, tag: str) -> None:
+        tl = tag.lower()
+        if self._skip_depth > 0:
+            if tl in _SKIP_TAGS:
+                self._skip_depth -= 1
+            return
+        if tl == "head":
+            self._in_head = False
+            return
+        if tl == "title":
+            self._in_title = False
+            return
+        if tl in _VOID_TAGS or tl not in self._open_tags:
+            return
+        while self._open_tags:
+            top = self._open_tags.pop()
+            self._body_chunks.append(f"</{top}>")
+            self._body_bytes += len(top) + 3
+            if top == tl:
+                break
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        if self._in_title:
+            self._title_parts.append(data)
+            return
+        if self._in_head or self._budget_full:
+            return
+        collapsed = re.sub(r"[ \t\r\n]+", " ", data)
+        if not collapsed:
+            return
+        escaped = html.escape(collapsed, quote=False)
+        if not self._emit_raw(escaped):
+            avail = self.MAX_BODY_BYTES - self._body_bytes
+            if avail > 16:
+                prefix = collapsed[: max(0, avail // 3 - 4)]
+                if prefix:
+                    self._body_chunks.append(html.escape(prefix, quote=False))
+                    self._body_bytes += len(prefix.encode("utf-8"))
+
+    def finish(self) -> bytes:
+        while self._open_tags:
+            top = self._open_tags.pop()
+            self._body_chunks.append(f"</{top}>")
+        title_txt = html.escape("".join(self._title_parts).strip() or "Web", quote=False)[:120]
+        doc = (
+            f"{_XHTML_MP_HEADER}"
+            f"<head><title>{title_txt}</title></head>\n"
+            f"<body>{''.join(self._body_chunks)}</body>\n"
+            f"</html>\n"
+        )
+        return doc.encode("utf-8", errors="replace")
+
+
+def _transcode_html_if_needed(body: bytes, content_type: str, base_url: str = "") -> tuple[bytes, str]:
+    """Transcode HTML/XHTML documents to compact XHTML Mobile 1.0 with http:// links."""
+    ct_low = content_type.lower()
+    if "html" not in ct_low:
+        if "wap.wml" in ct_low:
+            return _RE_HTML_HTTPS_ATTR.sub(rb"\1http://", body), content_type
+        return body, content_type
+    low_body = body.lower()
+    if (
+        "vnd.wap.xhtml+xml" in ct_low
+        and len(body) <= 32_768
+        and b"<script" not in low_body
+        and b"<svg" not in low_body
+    ):
+        return _RE_HTML_HTTPS_ATTR.sub(rb"\1http://", body), content_type
+    text = _decode_html_bytes(body, content_type)
+    parser = _FeaturePhoneHtmlTranscoder(base_url=base_url)
+    try:
+        parser.feed(text)
+        parser.close()
+        return parser.finish(), "application/vnd.wap.xhtml+xml; charset=utf-8"
+    except Exception:
+        rewritten = _RE_HTML_HTTPS_ATTR.sub(rb"\1http://", body)
+        return rewritten, content_type
+
+
+def _transcode_image(
+    body: bytes,
+    content_type: str,
+    max_width: int = 220,
+    max_height: int = 220,
+) -> tuple[bytes, str]:
+    """Convert WebP/AVIF or oversized images into compact baseline JPEG for feature-phone browsers."""
+    ct_low = content_type.lower()
+    if not ct_low.startswith("image/"):
+        return body, content_type
+    try:
+        with Image.open(io.BytesIO(body)) as im:
+            fmt = (im.format or "").upper()
+            needs_convert = (
+                fmt in ("WEBP", "AVIF")
+                or "webp" in ct_low
+                or "avif" in ct_low
+                or len(body) > 32_768
+                or im.width > max_width
+                or im.height > max_height
+            )
+            if not needs_convert:
+                return body, content_type
+            if getattr(im, "is_animated", False):
+                im.seek(0)
+            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                rgba = im.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[3])
+                out_im = bg
+            else:
+                out_im = im.convert("RGB")
+            if out_im.width > max_width or out_im.height > max_height:
+                out_im.thumbnail((max_width, max_height), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            out_im.save(buf, format="JPEG", quality=70, progressive=False, optimize=True)
+            return buf.getvalue(), "image/jpeg"
+    except Exception:
+        return body, content_type
+
+
+def _is_local_host(host: str) -> bool:
+    clean = host.strip().lower().strip("[]")
+    if not clean or clean == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(clean)
+        return ip.is_loopback or ip.is_private or ip.is_link_local
+    except ValueError:
+        return False
+
+
+def _build_xhtml_error_response(status: int, reason: str, detail: str) -> bytes:
+    title = html.escape(f"{status} {reason}", quote=False)
+    msg = html.escape(detail, quote=False)
+    body = (
+        f"{_XHTML_MP_HEADER}"
+        f"<head><title>{title}</title></head>\n"
+        f"<body><h3>{title}</h3><p>{msg}</p></body>\n"
+        f"</html>\n"
+    ).encode("utf-8", errors="replace")
+    head = (
+        f"HTTP/1.1 {status} {reason}\r\n"
+        f"Content-Type: application/vnd.wap.xhtml+xml; charset=utf-8\r\n"
+        f"Connection: close\r\n"
+        f"Content-Length: {len(body)}\r\n\r\n"
+    ).encode("ascii")
+    return head + body
 
 
 def _decode_chunked(data: bytes) -> bytes:
@@ -182,7 +555,7 @@ class HttpForwardingProxy:
         *,
         host: str = "127.0.0.1",
         port: int = 0,
-        timeout: float = 15.0,
+        timeout: float = 8.0,
         ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         self.host = host
@@ -224,6 +597,10 @@ class HttpForwardingProxy:
             method, target = parts[0].upper(), parts[1]
 
             if method == "CONNECT":
+                host_only = target.partition(":")[0].lower()
+                if host_only in _DEAD_RELAY_HOSTS:
+                    client.sendall(_build_xhtml_error_response(502, "Bad Gateway", f"Relay disabled: {host_only}"))
+                    return
                 self._handle_connect(client, target)
                 return
 
@@ -232,17 +609,16 @@ class HttpForwardingProxy:
                 client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
                 return
 
+            u_host = (urllib.parse.urlsplit(url).hostname or "").lower()
+            if u_host in _DEAD_RELAY_HOSTS:
+                client.sendall(_build_xhtml_error_response(502, "Bad Gateway", f"Relay disabled: {u_host}"))
+                return
+
             raw_resp = self._fetch_with_redirects(method, url, headers, body)
             client.sendall(raw_resp)
         except Exception as exc:
-            msg = f"Proxy error: {exc}".encode("utf-8", errors="replace")
             try:
-                client.sendall(
-                    f"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: {len(msg)}\r\n\r\n".encode(
-                        "ascii"
-                    )
-                    + msg
-                )
+                client.sendall(_build_xhtml_error_response(502, "Bad Gateway", f"Proxy error: {exc}"))
             except OSError:
                 pass
         finally:
@@ -303,8 +679,26 @@ class HttpForwardingProxy:
         t1.join()
         t2.join()
 
+    @staticmethod
+    def _upgrade_http_to_https(url: str) -> str | None:
+        u = urllib.parse.urlsplit(url)
+        if u.scheme.lower() != "http" or not u.hostname:
+            return None
+        host_fmt = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
+        if u.port and u.port != 80:
+            netloc = f"{host_fmt}:{u.port}"
+        else:
+            netloc = host_fmt
+        return urllib.parse.urlunsplit(("https", netloc, u.path or "/", u.query, u.fragment))
+
     def _fetch_once(
-        self, method: str, url: str, headers: dict[str, str], body: bytes
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes,
+        *,
+        ua_override: str | None = None,
     ) -> tuple[int, str, list[tuple[str, str]], bytes]:
         u = urllib.parse.urlsplit(url)
         scheme = u.scheme.lower()
@@ -327,7 +721,11 @@ class HttpForwardingProxy:
                 "expect",
             ):
                 continue
+            if kl == "user-agent" and ua_override is not None:
+                continue
             out_headers[k] = v
+        if ua_override is not None:
+            out_headers["User-Agent"] = ua_override
         out_headers["Host"] = u.netloc
         out_headers["Accept-Encoding"] = "identity"
         out_headers["Connection"] = "close"
@@ -352,13 +750,47 @@ class HttpForwardingProxy:
         cur_method = method
         cur_url = url
         cur_body = body
+        ua_override: str | None = None
         status = 502
         reason = "Bad Gateway"
         resp_headers: list[tuple[str, str]] = []
         resp_body = b""
 
         for _ in range(6):
-            status, reason, resp_headers, resp_body = self._fetch_once(cur_method, cur_url, headers, cur_body)
+            host_now = urllib.parse.urlsplit(cur_url).hostname or ""
+            external = not _is_local_host(host_now)
+            try:
+                status, reason, resp_headers, resp_body = self._fetch_once(
+                    cur_method, cur_url, headers, cur_body, ua_override=ua_override
+                )
+            except (OSError, http.client.HTTPException, TimeoutError):
+                if external:
+                    https_url = self._upgrade_http_to_https(cur_url)
+                    if https_url:
+                        cur_url = https_url
+                        ua_override = _MODERN_MOBILE_UA
+                        status, reason, resp_headers, resp_body = self._fetch_once(
+                            cur_method, cur_url, headers, cur_body, ua_override=ua_override
+                        )
+                    else:
+                        raise
+                else:
+                    raise
+
+            if external and status in (400, 403, 406, 502, 503, 520, 521, 522, 525):
+                https_url = self._upgrade_http_to_https(cur_url)
+                if https_url:
+                    cur_url = https_url
+                    ua_override = _MODERN_MOBILE_UA
+                    status, reason, resp_headers, resp_body = self._fetch_once(
+                        cur_method, cur_url, headers, cur_body, ua_override=ua_override
+                    )
+            if external and status in (403, 406, 429, 503) and ua_override is None:
+                ua_override = _MODERN_MOBILE_UA
+                status, reason, resp_headers, resp_body = self._fetch_once(
+                    cur_method, cur_url, headers, cur_body, ua_override=ua_override
+                )
+
             if status in (301, 302, 303, 307, 308):
                 loc = next((v for k, v in resp_headers if k.lower() == "location"), None)
                 if loc:
@@ -379,6 +811,7 @@ class HttpForwardingProxy:
                 continue
             if kl == "content-type":
                 content_type = v
+                continue
             if kl in (
                 "transfer-encoding",
                 "content-length",
@@ -386,6 +819,9 @@ class HttpForwardingProxy:
                 "keep-alive",
                 "strict-transport-security",
                 "public-key-pins",
+                "content-security-policy",
+                "x-frame-options",
+                "alt-svc",
             ):
                 continue
             if kl == "location" and v.lower().startswith("https://"):
@@ -393,7 +829,13 @@ class HttpForwardingProxy:
             filtered_headers.append((k, v))
 
         resp_body = _decompress_body(resp_body, content_enc)
-        resp_body = _rewrite_html_https_links(resp_body, content_type)
+        ct_low = content_type.lower()
+        if "html" in ct_low or "wap.wml" in ct_low:
+            resp_body, content_type = _transcode_html_if_needed(resp_body, content_type, cur_url)
+        elif ct_low.startswith("image/"):
+            resp_body, content_type = _transcode_image(resp_body, content_type)
+        if content_type:
+            filtered_headers.append(("Content-Type", content_type))
         filtered_headers.append(("Connection", "close"))
         filtered_headers.append(("Content-Length", str(len(resp_body))))
 
@@ -431,6 +873,7 @@ class _VirtualSocket:
     last_error: int = 0
     peer_ip: bytes = b"\x00\x00\x00\x00"
     peer_port: int = 0
+    last_read_notify_tick: int = 0
     recv_buf: bytearray = field(default_factory=bytearray)
     udp_queue: deque[tuple[bytes, bytes, int]] = field(default_factory=deque)
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -439,7 +882,7 @@ class _VirtualSocket:
 class HostNetworkBridge:
     """Host-backed implementation of MTK ABM GPRS PDP setup and SOC BSD socket APIs."""
 
-    MAX_SOCKETS = 16
+    MAX_SOCKETS = 32
 
     def __init__(
         self,
@@ -459,6 +902,7 @@ class HostNetworkBridge:
         self._sockets: dict[int, _VirtualSocket] = {}
         self._aborted_dns: set[tuple[int, int]] = set()
         self._shutting_down = False
+        self._tick_count = 0
 
         self.abm_setup_count = 0
         self.connect_count = 0
@@ -587,7 +1031,7 @@ class HostNetworkBridge:
                 sock = vsock.host_sock
                 if sock is None or vsock.closed:
                     return
-                sock.settimeout(10.0)
+                sock.settimeout(6.0)
                 sock.connect((target_host, target_port))
                 sock.settimeout(None)
                 with vsock.lock:
@@ -596,6 +1040,7 @@ class HostNetworkBridge:
                     vsock.connected = True
                     vsock.connecting = False
                 self._notify_socket(vsock, SOC_CONNECT, result=1, error_cause=0)
+                self._notify_socket(vsock, SOC_WRITE, result=1, error_cause=0)
                 self._start_tcp_reader(vsock)
             except OSError:
                 with vsock.lock:
@@ -642,6 +1087,8 @@ class HostNetworkBridge:
                     was_empty = len(vsock.recv_buf) == 0
                     vsock.recv_buf.extend(chunk)
                     self.bytes_received += len(chunk)
+                    if was_empty:
+                        vsock.last_read_notify_tick = self._tick_count
                 if was_empty:
                     self._notify_socket(vsock, SOC_READ, result=1, error_cause=0)
 
@@ -666,6 +1113,8 @@ class HostNetworkBridge:
                     was_empty = len(vsock.udp_queue) == 0
                     vsock.udp_queue.append((data, ip_b, addr[1]))
                     self.bytes_received += len(data)
+                    if was_empty:
+                        vsock.last_read_notify_tick = self._tick_count
                 if was_empty:
                     self._notify_socket(vsock, SOC_READ, result=1, error_cause=0)
 
@@ -780,15 +1229,21 @@ class HostNetworkBridge:
             vsock.nbio = bool(val)
         elif option == SOC_ASYNC:
             emit_conn = False
+            emit_write = False
             emit_read = False
             with vsock.lock:
                 vsock.async_events = val
                 if (val & SOC_CONNECT) and vsock.connected and not vsock.connect_notified:
                     emit_conn = True
+                if (val & SOC_WRITE) and vsock.connected:
+                    emit_write = True
                 if (val & SOC_READ) and (len(vsock.recv_buf) > 0 or len(vsock.udp_queue) > 0):
+                    vsock.last_read_notify_tick = self._tick_count
                     emit_read = True
             if emit_conn:
                 self._notify_socket(vsock, SOC_CONNECT, result=1, error_cause=0)
+            if emit_write:
+                self._notify_socket(vsock, SOC_WRITE, result=1, error_cause=0)
             if emit_read:
                 self._notify_socket(vsock, SOC_READ, result=1, error_cause=0)
         elif option == SOC_NODELAY and vsock.host_sock is not None and vsock.sock_type == SOC_SOCK_STREAM:
@@ -894,6 +1349,24 @@ class HostNetworkBridge:
     def on_frame_tick(self) -> None:
         if not self.enabled or self._shutting_down:
             return
+        self._tick_count += 1
+        if self._tick_count % 15 == 0:
+            with self._lock:
+                socks = list(self._sockets.values())
+            for vsock in socks:
+                should_renotify = False
+                with vsock.lock:
+                    has_data = len(vsock.recv_buf) > 0 or len(vsock.udp_queue) > 0
+                    if (
+                        not vsock.closed
+                        and has_data
+                        and (vsock.async_events & SOC_READ)
+                        and (self._tick_count - vsock.last_read_notify_tick) >= 15
+                    ):
+                        vsock.last_read_notify_tick = self._tick_count
+                        should_renotify = True
+                if should_renotify:
+                    self._notify_socket(vsock, SOC_READ, result=1, error_cause=0)
         with self._lock:
             batch = list(self._pending_ilms)
             self._pending_ilms.clear()
@@ -1125,5 +1598,24 @@ def install_network_hooks(
     _reg("soc_getsockaddr", _on_soc_getsockaddr)
     _reg("soc_ready_for_read", _on_soc_ready_for_read)
     _reg("soc_bind", _on_soc_bind)
+
+    if enable_net and enable_https_proxy:
+        _reg("QQBIsLocalWWW", lambda _uc, _a: 0)
+
+        def _clear_qqb_force_proxy(uc_inst: Uc, _a: int) -> None:
+            ctx = uc_inst.reg_read(UC_ARM_REG_R0)
+            if (0x00001000 <= ctx < 0x02000000) or (0xF0000000 <= ctx < 0xF2000000):
+                uc_inst.mem_write(ctx + 0x72, b"\x00")
+
+        for qqb_fn in ("BrowserApp_HttpGet", "BrowserApp_HttpGetThroughDirectWap"):
+            sym = syms.get_symbol(qqb_fn)
+            if sym is not None and not hooks.is_handled(sym.addr):
+                hooks.register(
+                    qqb_fn,
+                    sym.addr,
+                    _clear_qqb_force_proxy,
+                    passthrough=True,
+                    thumb=(sym.kind == "T"),
+                )
 
     return bridge

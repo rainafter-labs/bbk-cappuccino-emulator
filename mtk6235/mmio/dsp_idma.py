@@ -41,6 +41,7 @@ class ShareDspDevice:
         self._wt_active = False
         self._wt_stop_ticks = 0
         self._wt_tick_div = 0
+        self._pcm_rec_tick_div = 0
         self._write_u16(0x0000, 0x5555)
 
     def _page(self, page_idx: int) -> bytearray:
@@ -134,13 +135,36 @@ class ShareDspDevice:
         elif bgsnd_ctrl == 0x0003:
             self._write_u16(0x0100027C, 0x0000)
 
-        # PCM controller (DP_PCM_CTRL @ 0xA1000256 & 0xA1000414)
-        if self._read_u16(0x01000256) == 0x0800:
+        # Speech enhancement handshakes (EC/AEC @ 0xA1000344, ULNR @ 0xA1000396, DLNR @ 0xA10003AC)
+        for spe_off in (0x01000344, 0x01000396, 0x010003AC):
+            spe_val = self._read_u16(spe_off)
+            if spe_val == 0x0001:
+                self._write_u16(spe_off, 0x0002)
+            elif spe_val == 0x0003:
+                self._write_u16(spe_off, 0x0000)
+
+        # PCM controller (DP_PCM_CTRL @ 0xA1000256: START 0x0200 -> RECORDING 0x0400, STOP 0x0800 -> IDLE 0x0000)
+        pcm_rec_ctrl = self._read_u16(0x01000256)
+        if pcm_rec_ctrl == 0x0200:
+            self._write_u16(0x01000256, 0x0400)
+            self._pcm_rec_tick_div = 0
+            self._write_u16(0x01000258, 0)
+            self._write_u16(0x0100025A, 160)
+        elif pcm_rec_ctrl == 0x0400:
+            self._pcm_rec_tick_div += 1
+            if self._pcm_rec_tick_div >= 4 and self._cirq is not None and self._read_u16(0x01000008) == 0:
+                self._pcm_rec_tick_div = 0
+                self._write_u16(0x01000258, 0)
+                self._write_u16(0x0100025A, 160)
+                self._write_u16(0x01000008, 0xAA56)  # DP_D2C_PCM_REC_INT
+                self._cirq.raise_code(40)  # L1D_DSP22CPU -> L1SP_D2C_LISR -> mediaHisr -> pcmRecordHisr
+        elif pcm_rec_ctrl == 0x0800:
             self._write_u16(0x01000256, 0x0000)
+            self._pcm_rec_tick_div = 0
 
         # WAV/PCM playback handshake (0xA1000414: START 1 -> RUNNING 8, STOP/END -> IDLE 0)
         pcm_ctrl = self._read_u16(0x01000414)
         if pcm_ctrl == 0x0001:
             self._write_u16(0x01000414, 0x0008)
-        elif pcm_ctrl in (0x0002, 0x0004, 0x0010):
+        elif pcm_ctrl in (0x0002, 0x0004, 0x0010, 0x0040):
             self._write_u16(0x01000414, 0x0000)

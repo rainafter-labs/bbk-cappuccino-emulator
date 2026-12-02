@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import argparse
-import os
 from pathlib import Path
 
+from mtk6235.hle.camera import discover_v4l2_device
 from mtk6235.machine import MT6235Machine
 
 
@@ -78,7 +78,7 @@ def main() -> int:
     parser.add_argument(
         "--camera",
         default=None,
-        help="Host V4L2 camera device (e.g. /dev/video0) or 'synthetic' (default: /dev/video0 in GUI mode if available)",
+        help="Host V4L2 camera device (e.g. /dev/video0), 'auto', or 'synthetic' (default: auto-detect in GUI mode)",
     )
     parser.add_argument("--no-camera", action="store_true", help="Disable camera HLE redirection")
     parser.add_argument(
@@ -101,8 +101,8 @@ def main() -> int:
         camera_dev = None
     elif args.camera is not None:
         camera_dev = args.camera
-    elif not args.headless and os.path.exists("/dev/video0"):
-        camera_dev = "/dev/video0"
+    elif not args.headless:
+        camera_dev = discover_v4l2_device() or "synthetic"
     else:
         camera_dev = "synthetic"
 
@@ -122,6 +122,8 @@ def main() -> int:
         dump_fb=args.dump_fb,
     )
     print(f"Loaded {len(machine.syms)} symbols from {fw_dir}")
+    if not args.no_camera:
+        print(f"[CAMERA] Configured source: {camera_dev}")
     skipper = BootAnimSkipper(machine) if args.skip_boot_anim else None
 
     if args.headless:

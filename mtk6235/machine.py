@@ -176,6 +176,7 @@ class MT6235Machine:
             self.syms,
             self.lcd,
             self.uc,
+            ilm_injector=self.ilm_injector,
             camera_device=camera_device,
             enable_camera=enable_camera,
         )

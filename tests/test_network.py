@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gzip
 import http.server
+import io
 import shutil
 import socket
 import socketserver
@@ -13,6 +14,11 @@ import threading
 import time
 from pathlib import Path
 
+from PIL import Image
+from unicorn import UC_ARCH_ARM, UC_MODE_ARM, Uc
+
+from mtk6235.hle.boot_mmu import install_boot_mmu_hooks
+from mtk6235.hle.hooks import HookManager
 from mtk6235.hle.network import (
     ABM_L4C_SAP,
     MOD_ABM,
@@ -26,6 +32,7 @@ from mtk6235.hle.network import (
     SOC_ASYNC,
     SOC_CLOSE,
     SOC_CONNECT,
+    SOC_LIMIT_RESOURCE,
     SOC_NBIO,
     SOC_NREAD,
     SOC_READ,
@@ -34,10 +41,15 @@ from mtk6235.hle.network import (
     SOC_SOCK_STREAM,
     SOC_SUCCESS,
     SOC_WOULDBLOCK,
+    SOC_WRITE,
     HostNetworkBridge,
     HttpForwardingProxy,
+    _FeaturePhoneHtmlTranscoder,
+    _transcode_html_if_needed,
+    _transcode_image,
 )
 from mtk6235.machine import MT6235Machine
+from mtk6235.symbols import Symbol, SymbolTable
 from run import BootAnimSkipper
 
 FW_DIR = Path(__file__).resolve().parent.parent / "firmware"
@@ -473,3 +485,165 @@ def test_firmware_boot_with_network_bridge_and_live_socket_flow(tmp_path: Path) 
         m.disk.flush()
         if m.sd_disk is not None:
             m.sd_disk.close()
+
+
+def test_html_xhtml_mp_and_image_transcoding() -> None:
+    # 1. Complex HTML5 UTF-8 -> clean XHTML-MP (scripts/styles/svg stripped, https -> http, well-formed)
+    raw_html = (
+        "<!doctype html><html><head><title>测试页面</title>"
+        "<script>alert(1);</script><style>body{color:red}</style></head>"
+        '<body><svg><rect width="10" height="10"/></svg>'
+        '<h1>欢迎</h1><p><a href="https://example.com/go">跳转</a></p>'
+        '<form action="https://example.com/s"><input name="q" /><button>Go</button></form>'
+        "</body></html>"
+    ).encode("utf-8")
+    out, out_ct = _transcode_html_if_needed(raw_html, "text/html; charset=utf-8", "http://example.com/")
+    assert out_ct == "application/vnd.wap.xhtml+xml; charset=utf-8"
+    assert b"application/xhtml+xml" not in out_ct.encode()
+    assert b"-//WAPFORUM//DTD XHTML Mobile 1.0//EN" in out
+    assert b"alert(1)" not in out and b"color:red" not in out and b"<svg" not in out
+    assert b'href="http://example.com/go"' in out and b'action="http://example.com/s"' in out
+    assert b'type="text"' in out
+    assert "测试页面".encode("utf-8") in out and "欢迎".encode("utf-8") in out
+
+    # 2. GB18030 meta charset decoding + >48 KiB truncation still well-formed & bounded
+    gb_body = (
+        "<html><head><meta charset='gb2312'><title>新浪</title></head><body>"
+        + ("<p>中文新闻内容</p>" * 4000)
+        + "</body></html>"
+    ).encode("gb18030")
+    gb_out, gb_ct = _transcode_html_if_needed(gb_body, "text/html", "http://sina.cn/")
+    assert gb_ct == "application/vnd.wap.xhtml+xml; charset=utf-8"
+    assert len(gb_out) <= 49_152
+    assert gb_out.rstrip().endswith(b"</html>")
+    assert "中文新闻内容".encode("utf-8") in gb_out
+
+    # 3. Clean native vnd.wap.xhtml+xml is preserved (only https -> http)
+    native_wap = b'<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body><a href="https://a.test/">Go</a></body></html>'
+    wap_out, wap_ct = _transcode_html_if_needed(native_wap, "application/vnd.wap.xhtml+xml")
+    assert wap_ct == "application/vnd.wap.xhtml+xml"
+    assert b'href="http://a.test/"' in wap_out
+
+    # 4. Direct parser usage leaves no fallback artifacts
+    tr = _FeaturePhoneHtmlTranscoder(base_url="http://site.test/a/b")
+    tr.feed('<p><a href="//cdn.site.test/x">CDN</a></p>')
+    tr.close()
+    assert b'href="http://cdn.site.test/x"' in tr.finish()
+
+    # 5. Image transcoding: WebP and oversized PNG -> compact baseline JPEG <= 220px
+    webp_buf = io.BytesIO()
+    Image.new("RGBA", (300, 150), (20, 120, 220, 200)).save(webp_buf, format="WEBP")
+    jpg_bytes, jpg_ct = _transcode_image(webp_buf.getvalue(), "image/webp")
+    assert jpg_ct == "image/jpeg"
+    with Image.open(io.BytesIO(jpg_bytes)) as im_out:
+        assert im_out.format == "JPEG"
+        assert max(im_out.size) <= 220
+
+    png_buf = io.BytesIO()
+    Image.new("RGBA", (640, 480), (255, 80, 40, 255)).save(png_buf, format="PNG")
+    jpg2_bytes, jpg2_ct = _transcode_image(png_buf.getvalue(), "image/png")
+    assert jpg2_ct == "image/jpeg"
+    with Image.open(io.BytesIO(jpg2_bytes)) as im2:
+        assert max(im2.size) <= 220
+
+
+def test_proxy_dead_relay_fast_fail_and_xhtml_502() -> None:
+    proxy = HttpForwardingProxy(timeout=2.0)
+    try:
+        with socket.create_connection((proxy.host, proxy.port), timeout=3.0) as s:
+            s.sendall(b"GET http://mttbro.3g.qq.com:8080/ HTTP/1.1\r\nHost: mttbro.3g.qq.com:8080\r\n\r\n")
+            resp = _recv_all(s)
+        head, _, body = resp.partition(b"\r\n\r\n")
+        assert b"502 Bad Gateway" in head
+        assert b"application/vnd.wap.xhtml+xml" in head
+        assert b"Relay disabled: mttbro.3g.qq.com" in body
+
+        with socket.create_connection((proxy.host, proxy.port), timeout=3.0) as s:
+            s.sendall(b"CONNECT mttbro.3g.qq.com:8080 HTTP/1.1\r\nHost: mttbro.3g.qq.com:8080\r\n\r\n")
+            resp2 = _recv_all(s)
+        assert b"502 Bad Gateway" in resp2 and b"application/vnd.wap.xhtml+xml" in resp2
+    finally:
+        proxy.shutdown()
+
+
+def test_bridge_max_sockets_32_soc_write_and_read_renotify() -> None:
+    uc = _FakeUc()
+    ilm = _FakeIlmInjector()
+    bridge = HostNetworkBridge(uc, ilm, enable_net=True, enable_https_proxy=False)  # type: ignore[arg-type]
+    assert bridge.MAX_SOCKETS == 32
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+
+    def _srv_once() -> None:
+        conn, _ = srv.accept()
+        with conn:
+            conn.sendall(b"PENDING_BYTES")
+            time.sleep(0.15)
+
+    threading.Thread(target=_srv_once, daemon=True).start()
+    sids: list[int] = []
+    try:
+        sid = bridge.create(0, SOC_SOCK_STREAM, 0, 120, 1)
+        assert sid == 0
+        sids.append(sid)
+        assert bridge.setsockopt(sid, SOC_ASYNC, bytes([SOC_READ | SOC_WRITE | SOC_CONNECT | SOC_CLOSE])) == SOC_SUCCESS
+        assert bridge.connect(sid, socket.inet_aton("127.0.0.1"), port) == SOC_WOULDBLOCK
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            bridge.on_frame_tick()
+            events = [e[4][1] for e in ilm.events if e[3] == MSG_ID_APP_SOC_NOTIFY_IND]
+            if SOC_CONNECT in events and SOC_WRITE in events and SOC_READ in events:
+                break
+            time.sleep(0.01)
+
+        events = [e[4][1] for e in ilm.events if e[3] == MSG_ID_APP_SOC_NOTIFY_IND]
+        assert SOC_CONNECT in events
+        assert SOC_WRITE in events
+        assert SOC_READ in events
+
+        # Leave bytes unread across 30 frame ticks -> expect at least one SOC_READ re-notification
+        ilm.events.clear()
+        for _ in range(30):
+            bridge.on_frame_tick()
+        renotify = [e for e in ilm.events if e[3] == MSG_ID_APP_SOC_NOTIFY_IND and e[4][1] == SOC_READ]
+        assert len(renotify) >= 1
+
+        # Verify 32-socket capacity before hitting SOC_LIMIT_RESOURCE
+        while len(sids) < 32:
+            nsid = bridge.create(0, SOC_SOCK_SMS, 0, 79, 0)
+            assert nsid >= 0
+            sids.append(nsid)
+        assert bridge.create(0, SOC_SOCK_SMS, 0, 79, 0) == SOC_LIMIT_RESOURCE
+    finally:
+        bridge.shutdown()
+        srv.close()
+
+
+def test_icache_invalidation_dual_alias_and_cp15_hooks() -> None:
+    uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+    uc.mem_map(0x00000000, 0x00200000)
+    uc.mem_map(0xF0000000, 0x00200000)
+    hooks = HookManager(uc)
+
+    # Should cleanly handle both PA and VA LPSDRAM aliases without raising
+    hooks.invalidate_cache(0x00010001, 64)
+    hooks.invalidate_cache(0xF0010001, 64)
+    hooks.invalidate_cache(0x01FF0000, 0x00200000)
+
+    syms = SymbolTable(
+        [
+            Symbol(0x1000, "T", "cp15_invalidate_icache"),
+            Symbol(0x1010, "T", "cp15_invalidate_icache_region"),
+            Symbol(0x1020, "T", "cp15_invalidate_idcache_region"),
+            Symbol(0x1030, "T", "cp15_invalidate_idcache_single"),
+            Symbol(0x1040, "T", "cp15_drain_write_buffer"),
+        ]
+    )
+    install_boot_mmu_hooks(hooks, syms)
+    for addr in (0x1000, 0x1010, 0x1020, 0x1030):
+        assert addr in hooks._hooks
+    assert 0x1040 in hooks._patched

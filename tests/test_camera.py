@@ -339,3 +339,102 @@ def test_camera_preview_and_capture_saves_valid_jpeg(tmp_path: Path) -> None:
     im = Image.open(io.BytesIO(cap_bytes))
     assert im.format == "JPEG"
     assert im.size == (240, 320), f"Unexpected JPEG size for {cap_path}: {im.size}"
+
+
+def test_host_camera_source_stop_proc_teardown() -> None:
+    import io as _io
+    import threading
+
+    src = HostCameraSource(device="synthetic")
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdout = _io.BytesIO(b"")
+            self.stderr = _io.BytesIO(b"")
+            self.terminated = False
+            self.killed = False
+            self.waited = False
+
+        def poll(self) -> int | None:
+            return 0 if self.waited else None
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def kill(self) -> None:
+            self.killed = True
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            self.waited = True
+            return 0
+
+    proc = _FakeProc()
+    done = threading.Event()
+    th = threading.Thread(target=lambda: done.wait(1.0), daemon=True)
+    err_th = threading.Thread(target=lambda: done.wait(1.0), daemon=True)
+    th.start()
+    err_th.start()
+    src._proc = proc  # type: ignore[assignment]
+    src._thread = th
+    src._err_thread = err_th
+    src._using_v4l2 = True
+    done.set()
+
+    src._stop_proc()
+    assert proc.terminated is True
+    assert proc.waited is True
+    assert proc.stdout.closed is True
+    assert proc.stderr.closed is True
+    assert src._proc is None
+    assert src._thread is None
+    assert src._err_thread is None
+    assert src._using_v4l2 is False
+
+
+def test_dsp_spe_and_pcm_record_d2c() -> None:
+    class _FakeCirq:
+        def __init__(self) -> None:
+            self.raised: list[int] = []
+
+        def raise_code(self, code: int) -> None:
+            self.raised.append(code)
+
+    cirq = _FakeCirq()
+    dsp = ShareDspDevice(cirq=cirq)  # type: ignore[arg-type]
+
+    # SPE SHERIF handshakes (AEC @ 0x01000344, ULNR @ 0x01000396, DLNR @ 0x010003AC)
+    for spe_off in (0x01000344, 0x01000396, 0x010003AC):
+        dsp.write(spe_off, 2, 0x0001)
+    dsp.on_frame_tick()
+    for spe_off in (0x01000344, 0x01000396, 0x010003AC):
+        assert dsp.read(spe_off, 2) == 0x0002
+        dsp.write(spe_off, 2, 0x0003)
+    dsp.on_frame_tick()
+    for spe_off in (0x01000344, 0x01000396, 0x010003AC):
+        assert dsp.read(spe_off, 2) == 0x0000
+
+    # WAV/PCM stop including 0x0040
+    dsp.write(0x01000414, 2, 0x0040)
+    dsp.on_frame_tick()
+    assert dsp.read(0x01000414, 2) == 0x0000
+
+    # DP_PCM_CTRL START (0x0200 -> 0x0400) & periodic 0xAA56 D2C every 4 ticks
+    dsp.write(0x01000256, 2, 0x0200)
+    dsp.on_frame_tick()
+    assert dsp.read(0x01000256, 2) == 0x0400
+    assert dsp.read(0x0100025A, 2) == 160
+    assert cirq.raised == []
+
+    for _ in range(4):
+        dsp.on_frame_tick()
+    assert dsp.read(0x01000008, 2) == 0xAA56
+    assert dsp.read(0x01000258, 2) == 0
+    assert dsp.read(0x0100025A, 2) == 160
+    assert cirq.raised == [40]
+
+    # Stop PCM recording (0x0800 -> 0x0000)
+    dsp.write(0x01000008, 2, 0)
+    dsp.write(0x01000256, 2, 0x0800)
+    dsp.on_frame_tick()
+    assert dsp.read(0x01000256, 2) == 0x0000

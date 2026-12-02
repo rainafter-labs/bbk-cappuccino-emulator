@@ -97,6 +97,30 @@ def install_boot_mmu_hooks(hooks: HookManager, syms: SymbolTable) -> CP15State:
     hook_opt("cp15_is_icache_enabled", lambda uc, _a: 1 if (state.c1_ctrl & (1 << 12)) else 0)
     hook_opt("cp15_is_dcache_enabled", lambda uc, _a: 1 if (state.c1_ctrl & (1 << 2)) else 0)
 
+    def _invalidate_icache_all(_uc: Uc, _a: int) -> None:
+        # Flush dynamic RAM heap/JIT window (above ROM/SECONDARY_ROM) in Unicorn's TCG cache.
+        hooks.invalidate_cache(0xF0C00000, 0x01400000)
+        return None
+
+    def _invalidate_icache_region(uc: Uc, _a: int) -> None:
+        # ARM firmware passes r0=addr, r1=32-byte cache line count.
+        addr, lines, *_ = hooks.read_args4(uc)
+        lines &= 0xFFFFFFFF
+        if lines:
+            byte_len = min(lines << 5, 0x02000000)
+            hooks.invalidate_cache(addr & ~0x1F, max(32, byte_len))
+        return None
+
+    def _invalidate_idcache_single(uc: Uc, _a: int) -> None:
+        addr, *_ = hooks.read_args4(uc)
+        hooks.invalidate_cache(addr & ~0x1F, 32)
+        return None
+
+    hook_opt("cp15_invalidate_icache", _invalidate_icache_all)
+    hook_opt("cp15_invalidate_icache_region", _invalidate_icache_region)
+    hook_opt("cp15_invalidate_idcache_region", _invalidate_icache_region)
+    hook_opt("cp15_invalidate_idcache_single", _invalidate_idcache_single)
+
     # All remaining cp15_* maintenance / protection calls become native BX LR no-ops
     for sym in syms.find_prefix("cp15_"):
         if not hooks.is_handled(sym.addr):

@@ -54,21 +54,28 @@ class HookManager:
         return clean in self._hooks or clean in self._patched
 
     def invalidate_cache(self, addr: int, size: int) -> None:
-        clean = addr & ~1
-        self.uc.ctl_remove_cache(clean, clean + size)
+        clean = max(0, int(addr) & ~1)
+        span = max(1, int(size))
+
+        def _remove(start: int, end: int) -> None:
+            if end <= start:
+                return
+            try:
+                self.uc.ctl_remove_cache(start, end)
+            except UcError:
+                pass
+
         # Dual-alias LPSDRAM mirror shares backing bytes across PA and cached VA.
         if clean < 0x02000000:
-            try:
-                alias = clean | 0xF0000000
-                self.uc.ctl_remove_cache(alias, alias + size)
-            except UcError:
-                pass
+            end = min(0x02000000, clean + span)
+            _remove(clean, end)
+            _remove(clean | 0xF0000000, end | 0xF0000000)
         elif 0xF0000000 <= clean < 0xF2000000:
-            try:
-                alias = clean & 0x01FFFFFF
-                self.uc.ctl_remove_cache(alias, alias + size)
-            except UcError:
-                pass
+            end = min(0xF2000000, clean + span)
+            _remove(clean, end)
+            _remove(clean & 0x01FFFFFF, end & 0x01FFFFFF)
+        else:
+            _remove(clean, min(0xFFFFFFFF, clean + span))
 
     def register(
         self,
