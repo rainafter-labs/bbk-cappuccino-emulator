@@ -1,0 +1,3 @@
+interface:
+  display_name: "commit-message-groups"
+  short_description: "为暂存区变更划分提交组并生成中文信息；用于拆分提交。"

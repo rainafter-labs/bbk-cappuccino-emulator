@@ -6,6 +6,11 @@ authors = [
     { name = "IceTeacher", email = "Ice.Teacher@Outlook.com" }
 ]
 requires-python = ">=3.13"
+license = "GPL-2.0-only"
+license-files = ["LICENSE"]
+classifiers = [
+    "Programming Language :: Python :: 3.13",
+]
 dependencies = [
     "pillow>=13.0.0",
     "pygame-ce>=2.5.8",
