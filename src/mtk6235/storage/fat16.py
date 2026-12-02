@@ -1,16 +1,10 @@
 from __future__ import annotations
 
-from pathlib import Path
-import shutil
 import struct
-import subprocess
-import tempfile
+from pathlib import Path
 from typing import Protocol
 
 SECTOR_SIZE = 512
-DEFAULT_SD_PACK_DIR = Path(
-    "/home/IceTeacher/.t3/scratch/2026-12-01-d5ac680b-aa91-46de-bc70-f703d8eccc55-e1542f53/bbk_i518_pack"
-)
 
 
 def _sfn_checksum(sfn11: bytes) -> int:
@@ -56,7 +50,6 @@ def _make_sfn(name: str, existing: set[bytes]) -> bytes:
 
 def _lfn_entries(long_name: str, sfn11: bytes) -> bytes:
     """Generate VFAT Long File Name directory entries (in reverse order before SFN)."""
-    # Only emit LFN if name is not a strict uppercase 8.3 ASCII name
     try:
         ascii_name = long_name.encode("ascii").decode("ascii")
         is_plain_83 = (
@@ -105,7 +98,6 @@ class Fat16PartitionBuilder:
         self.root_entries = 512
         self.root_sectors = (self.root_entries * 32 + SECTOR_SIZE - 1) // SECTOR_SIZE
 
-        # Compute FAT16 sectors per FAT
         data_approx = total_sectors - self.reserved_sectors - self.root_sectors
         clusters_approx = data_approx // self.spc + 2
         self.fat_sectors = (clusters_approx * 2 + SECTOR_SIZE - 1) // SECTOR_SIZE
@@ -128,7 +120,10 @@ class Fat16PartitionBuilder:
         bpb = bytearray(SECTOR_SIZE)
         bpb[0:3] = b"\xEB\x3C\x90"
         bpb[3:11] = b"MSDOS5.0"
-        struct.pack_into("<HBHBHHBHHHII", bpb, 11,
+        struct.pack_into(
+            "<HBHBHHBHHHII",
+            bpb,
+            11,
             SECTOR_SIZE,
             self.spc,
             self.reserved_sectors,
@@ -169,7 +164,6 @@ class Fat16PartitionBuilder:
         return first, len(data)
 
     def _make_dirent(self, sfn11: bytes, attr: int, first_cluster: int, size: int) -> bytes:
-        # DOS time 10:53:00 -> 0x56A0, date 2012-06-01 -> ((2012-1980)<<9)|(6<<5)|1 = 0x40C1
         return struct.pack(
             "<11sBBBHHHHHHHI",
             sfn11,
@@ -253,128 +247,13 @@ class Fat16PartitionBuilder:
         self._root_dir[0 : len(entries)] = entries
 
     def finalize(self) -> bytes:
-        # Write FAT1 and FAT2
         fat_bytes = struct.pack(f"<{len(self.fat)}H", *self.fat)
         for f_idx in range(self.num_fats):
             off = (self.reserved_sectors + f_idx * self.fat_sectors) * SECTOR_SIZE
             self.image[off : off + len(fat_bytes)] = fat_bytes
-        # Write root directory
         root_off = (self.reserved_sectors + self.num_fats * self.fat_sectors) * SECTOR_SIZE
         self.image[root_off : root_off + len(self._root_dir)] = self._root_dir
         return bytes(self.image)
-
-
-def build_nand_fat_image(
-    out_path: Path,
-    rar_path: Path | None = None,
-    extra_dir: Path | None = None,
-) -> int:
-    """Create a 64 MiB MBR + dual FAT16 disk image populated with factory config/.
-
-    Returns total sector count (512-byte sectors).
-    """
-    part1_lba = 63
-    part1_secs = 65473  # ~32 MiB
-    part2_lba = 65536
-    part2_secs = 65536  # 32 MiB
-    total_sectors = part2_lba + part2_secs
-
-    with tempfile.TemporaryDirectory() as td:
-        staging = Path(td) / "root"
-        staging.mkdir()
-        if rar_path is not None and rar_path.exists():
-            tmp_rar = Path(td) / "rar"
-            tmp_rar.mkdir()
-            subprocess.check_call(
-                ["unrar", "x", "-y", "-idq", str(rar_path), "config/*", str(tmp_rar)]
-            )
-            cfg_dir = tmp_rar / "config"
-            if cfg_dir.exists():
-                for item in cfg_dir.iterdir():
-                    dst = staging / item.name
-                    if item.is_dir():
-                        shutil.copytree(item, dst, dirs_exist_ok=True)
-                    else:
-                        shutil.copy2(item, dst)
-        if extra_dir is not None and extra_dir.exists():
-            for item in extra_dir.iterdir():
-                dst = staging / item.name
-                if item.is_dir():
-                    shutil.copytree(item, dst, dirs_exist_ok=True)
-                else:
-                    shutil.copy2(item, dst)
-
-        # BBKCheckForDataCpy checks D:\test.txt to confirm factory data copy completion
-        marker = staging / "test.txt"
-        if not marker.exists():
-            marker.write_bytes(b"BBK_FACTORY_DATA_OK\n")
-
-        p1 = Fat16PartitionBuilder(total_sectors=part1_secs, sectors_per_cluster=4)
-        p1.add_host_tree(staging)
-        p1_bytes = p1.finalize()
-
-        p2 = Fat16PartitionBuilder(total_sectors=part2_secs, sectors_per_cluster=4)
-        p2.add_host_tree(staging)
-        p2_bytes = p2.finalize()
-
-    mbr = bytearray(SECTOR_SIZE)
-    # Partition 1 entry @ 0x1BE (FAT16 <=32MB type 0x04 / >32MB 0x06)
-    struct.pack_into("<BBBBBBBBII", mbr, 0x1BE, 0x80, 1, 1, 0, 0x04, 254, 63, 255, part1_lba, part1_secs)
-    # Partition 2 entry @ 0x1CE (System/Public drive)
-    struct.pack_into("<BBBBBBBBII", mbr, 0x1CE, 0x00, 0, 1, 0, 0x06, 254, 63, 255, part2_lba, part2_secs)
-    mbr[510:512] = b"\x55\xAA"
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "wb") as f:
-        f.write(mbr)
-        f.write(b"\x00" * ((part1_lba - 1) * SECTOR_SIZE))
-        f.write(p1_bytes)
-        f.write(p2_bytes)
-
-    return total_sectors
-
-
-def build_sd_fat_image(
-    out_path: Path,
-    pack_dir: Path | None = None,
-    *,
-    extra_tree: Path | None = None,
-    total_sectors: int = 655_360,
-    sectors_per_cluster: int = 16,
-) -> int:
-    """Create an MBR + single FAT16B TF/SD card image populated with bbk_i518_pack data."""
-    part1_lba = 63
-    part1_secs = total_sectors - part1_lba
-
-    root_items: list[tuple[str, Path]] = []
-    if pack_dir is not None and pack_dir.exists():
-        for host_name, guest_name in (
-            ("i518系统文件", "系统文件"),
-            ("i518主题", "主题"),
-            ("i518 壁纸", "壁纸"),
-        ):
-            src = pack_dir / host_name
-            if src.exists():
-                root_items.append((guest_name, src))
-    if extra_tree is not None and extra_tree.exists():
-        for item in sorted(extra_tree.iterdir(), key=lambda p: p.name):
-            root_items.append((item.name, item))
-
-    p1 = Fat16PartitionBuilder(total_sectors=part1_secs, sectors_per_cluster=sectors_per_cluster)
-    p1.add_mapped_root_entries(root_items)
-    p1_bytes = p1.finalize()
-
-    mbr = bytearray(SECTOR_SIZE)
-    struct.pack_into("<BBBBBBBBII", mbr, 0x1BE, 0x00, 1, 1, 0, 0x06, 254, 63, 255, part1_lba, part1_secs)
-    mbr[510:512] = b"\x55\xAA"
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "wb") as f:
-        f.write(mbr)
-        f.write(b"\x00" * ((part1_lba - 1) * SECTOR_SIZE))
-        f.write(p1_bytes)
-
-    return total_sectors
 
 
 class SectorReadable(Protocol):

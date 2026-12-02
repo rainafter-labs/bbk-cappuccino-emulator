@@ -29,8 +29,6 @@ from mtk6235.mmio.lcd import LCD_HEIGHT, LCD_WIDTH, LcdDevice
 from mtk6235.storage.mkdisk import build_sd_fat_image
 from run import BootAnimSkipper
 
-FW_DIR = Path(__file__).resolve().parent.parent / "firmware"
-
 
 def test_lcd_device_compositing_colorkey_and_irq(tmp_path: Path) -> None:
     ram = ctypes.create_string_buffer(2 * 1024 * 1024)
@@ -98,34 +96,34 @@ def test_keypad_device_matrix_and_irq8() -> None:
     assert kp.read(0x0000, 2) == 0x0000
 
 
-def test_boot_renders_lcd_and_handles_keypad_irq(tmp_path: Path) -> None:
-    machine = MT6235Machine(FW_DIR, disk_path=tmp_path / "ui_nand.img")
-    # Boot until MMI_task starts AND first LCD frame has been rendered
-    while machine.total_steps < 40_000_000 and (
-        "MMI_task" not in machine.milestones_hit or machine.lcd.frame_count < 1
-    ):
-        ok, _ = machine.step_slice(50_000)
-        assert ok, f"Boot failed: {machine.diag.fatal_error}"
+def test_boot_renders_lcd_and_handles_keypad_irq(tmp_path: Path, firmware_dir: Path) -> None:
+    with MT6235Machine(firmware_dir, disk_path=tmp_path / "ui_nand.img") as machine:
+        # Boot until MMI_task starts AND first LCD frame has been rendered
+        while machine.total_steps < 40_000_000 and (
+            "MMI_task" not in machine.milestones_hit or machine.lcd.frame_count < 1
+        ):
+            ok, _ = machine.step_slice(50_000)
+            assert ok, f"Boot failed: {machine.diag.fatal_error}"
 
-    assert machine.lcd.frame_count >= 1
-    # Verify non-uniform pixel content in captured 240x320 RGB framebuffer
-    fb = machine.lcd.framebuffer
-    assert len(fb) == LCD_WIDTH * LCD_HEIGHT * 3
-    unique_samples = {tuple(fb[i : i + 3]) for i in range(0, len(fb), 99)}
-    assert len(unique_samples) > 3
+        assert machine.lcd.frame_count >= 1
+        # Verify non-uniform pixel content in captured 240x320 RGB framebuffer
+        fb = machine.lcd.framebuffer
+        assert len(fb) == LCD_WIDTH * LCD_HEIGHT * 3
+        unique_samples = {tuple(fb[i : i + 3]) for i in range(0, len(fb), 99)}
+        assert len(unique_samples) > 3
 
-    # Press and release OK key and run slices to verify CIRQ IRQ 8 triggers Kbd_LISR cleanly
-    assert machine.keypad.press("OK")
-    for _ in range(20):
-        ok, _ = machine.step_slice(50_000)
-        assert ok, f"Error after keypad press: {machine.diag.fatal_error}"
-    assert machine.keypad.release("OK")
-    for _ in range(20):
-        ok, _ = machine.step_slice(50_000)
-        assert ok, f"Error after keypad release: {machine.diag.fatal_error}"
+        # Press and release OK key and run slices to verify CIRQ IRQ 8 triggers Kbd_LISR cleanly
+        assert machine.keypad.press("OK")
+        for _ in range(20):
+            ok, _ = machine.step_slice(50_000)
+            assert ok, f"Error after keypad press: {machine.diag.fatal_error}"
+        assert machine.keypad.release("OK")
+        for _ in range(20):
+            ok, _ = machine.step_slice(50_000)
+            assert ok, f"Error after keypad release: {machine.diag.fatal_error}"
 
-    assert machine.cirq.raised_counts.get(8, 0) >= 2
-    assert machine.diag.fatal_error is None
+        assert machine.cirq.raised_counts.get(8, 0) >= 2
+        assert machine.diag.fatal_error is None
 
 
 def test_lcd_partial_roi_preserves_outer_pixels() -> None:
@@ -217,65 +215,65 @@ def test_lcd_w2m_writes_to_guest_ram_without_updating_display() -> None:
     assert bytes(ram[w2m_stride_addr + 8 : w2m_stride_addr + 12]) == src_bytes[4:8]
 
 
-def test_boot_reaches_desktop_and_opens_main_menu(tmp_path: Path) -> None:
-    machine = MT6235Machine(FW_DIR, disk_path=tmp_path / "desktop_nand.img")
+def test_boot_reaches_desktop_and_opens_main_menu(tmp_path: Path, firmware_dir: Path) -> None:
+    with MT6235Machine(firmware_dir, disk_path=tmp_path / "desktop_nand.img") as machine:
 
-    delay_armed = [False]
-    screens: list[int] = []
-    delay_addr = machine.syms.get("delay_animation_play")
-    assert delay_addr is not None
-    entry_scr_addr = machine.syms.get("EntryNewScreen")
-    assert entry_scr_addr is not None
+        delay_armed = [False]
+        screens: list[int] = []
+        delay_addr = machine.syms.get("delay_animation_play")
+        assert delay_addr is not None
+        entry_scr_addr = machine.syms.get("EntryNewScreen")
+        assert entry_scr_addr is not None
 
-    def _on_delay(_uc: object, _a: int, _s: int, _ud: object) -> None:
-        delay_armed[0] = True
+        def _on_delay(_uc: object, _a: int, _s: int, _ud: object) -> None:
+            delay_armed[0] = True
 
-    def _on_screen(uc: object, _a: int, _s: int, _ud: object) -> None:
-        screens.append(uc.reg_read(UC_ARM_REG_R0))  # type: ignore[attr-defined]
+        def _on_screen(uc: object, _a: int, _s: int, _ud: object) -> None:
+            screens.append(uc.reg_read(UC_ARM_REG_R0))  # type: ignore[attr-defined]
 
-    machine.uc.hook_add(UC_HOOK_CODE, _on_delay, begin=delay_addr & ~1, end=delay_addr & ~1)
-    machine.uc.hook_add(UC_HOOK_CODE, _on_screen, begin=entry_scr_addr & ~1, end=entry_scr_addr & ~1)
+        machine.uc.hook_add(UC_HOOK_CODE, _on_delay, begin=delay_addr & ~1, end=delay_addr & ~1)
+        machine.uc.hook_add(UC_HOOK_CODE, _on_screen, begin=entry_scr_addr & ~1, end=entry_scr_addr & ~1)
 
-    stage = 0
-    action_step = 0
-    desktop_step: int | None = None
+        stage = 0
+        action_step = 0
+        desktop_step: int | None = None
 
-    while machine.total_steps < 250_000_000:
-        ok, _ = machine.step_slice(50_000)
-        assert ok, f"Emulation failed: {machine.diag.fatal_error}"
-        assert "DRV_POWEROFF" not in machine.milestones_hit
+        while machine.total_steps < 250_000_000:
+            ok, _ = machine.step_slice(50_000)
+            assert ok, f"Emulation failed: {machine.diag.fatal_error}"
+            assert "DRV_POWEROFF" not in machine.milestones_hit
 
-        if stage == 0 and delay_armed[0] and machine.lcd.frame_count >= 9:
-            assert machine.keypad.press("OK")
-            stage = 1
-            action_step = machine.total_steps
-        elif stage == 1 and machine.total_steps - action_step >= 1_500_000:
-            assert machine.keypad.release("OK")
-            stage = 2
+            if stage == 0 and delay_armed[0] and machine.lcd.frame_count >= 9:
+                assert machine.keypad.press("OK")
+                stage = 1
+                action_step = machine.total_steps
+            elif stage == 1 and machine.total_steps - action_step >= 1_500_000:
+                assert machine.keypad.release("OK")
+                stage = 2
 
-        if desktop_step is None and (
-            "EntryScrnSimErrorScreen" in machine.milestones_hit
-            or "EntryIdleScreen" in machine.milestones_hit
-        ):
-            desktop_step = machine.total_steps
+            if desktop_step is None and (
+                "EntryScrnSimErrorScreen" in machine.milestones_hit
+                or "EntryIdleScreen" in machine.milestones_hit
+            ):
+                desktop_step = machine.total_steps
 
-        if stage == 2 and desktop_step is not None and machine.total_steps >= desktop_step + 20_000_000:
-            assert machine.keypad.press("LSK")
-            stage = 3
-            action_step = machine.total_steps
-        elif stage == 3 and machine.total_steps - action_step >= 1_500_000:
-            assert machine.keypad.release("LSK")
-            stage = 4
-        elif stage == 4 and 9732 in screens and machine.total_steps >= action_step + 15_000_000:
-            break
+            if stage == 2 and desktop_step is not None and machine.total_steps >= desktop_step + 20_000_000:
+                assert machine.keypad.press("LSK")
+                stage = 3
+                action_step = machine.total_steps
+            elif stage == 3 and machine.total_steps - action_step >= 1_500_000:
+                assert machine.keypad.release("LSK")
+                stage = 4
+            elif stage == 4 and 9732 in screens and machine.total_steps >= action_step + 15_000_000:
+                break
 
-    assert machine.diag.fatal_error is None
-    assert "EntryScrnSimErrorScreen" in machine.milestones_hit or "EntryIdleScreen" in machine.milestones_hit
-    assert machine.lcd.w2m_count > 0
-    assert 9732 in screens  # Main menu (exit_main_menu screen ID)
-    fb = machine.lcd.framebuffer
-    unique_samples = {tuple(fb[i : i + 3]) for i in range(0, len(fb), 99)}
-    assert len(unique_samples) > 10
+        assert machine.diag.fatal_error is None
+        assert "EntryScrnSimErrorScreen" in machine.milestones_hit or "EntryIdleScreen" in machine.milestones_hit
+        assert machine.lcd.w2m_count > 0
+        assert 9732 in screens  # Main menu (exit_main_menu screen ID)
+        fb = machine.lcd.framebuffer
+        unique_samples = {tuple(fb[i : i + 3]) for i in range(0, len(fb), 99)}
+        assert len(unique_samples) > 10
 
 
 def test_lcd_odd_width_and_alpha_formats() -> None:
@@ -370,7 +368,7 @@ def test_lcd_odd_width_and_alpha_formats() -> None:
     assert (pr >> 3, pg >> 2, pb >> 3) == (18, 48, 22)
 
 
-def test_audio_tone_synth_and_no_sim_calllog_no_crash(tmp_path: Path) -> None:
+def test_audio_tone_synth_and_no_sim_calllog_no_crash(tmp_path: Path, firmware_dir: Path) -> None:
     pcm = synthesize_dual_tone(1200, 0, 80)
     assert len(pcm) > 1000
     samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
@@ -381,42 +379,42 @@ def test_audio_tone_synth_and_no_sim_calllog_no_crash(tmp_path: Path) -> None:
 
     # Without SIM card, opening 通讯记录 shows "需要SIM卡才能操作" popup + plays alert tone
     # and MUST NOT crash with l1audio\tone2.c:1035 expr='I < 100'.
-    m = MT6235Machine(
-        FW_DIR,
+    with MT6235Machine(
+        firmware_dir,
         disk_path=tmp_path / "nosim_nand.img",
         enable_sd=False,
         enable_virtual_sim=False,
-    )
-    skipper = BootAnimSkipper(m)
-    while "EntryScrnSimErrorScreen" not in m.milestones_hit and m.total_steps < 100_000_000:
-        ok, _ = m.step_slice(250_000)
-        assert ok, m.diag.fatal_error
-        skipper.step()
-
-    def tap(key: str, wait_ticks: int = 160) -> None:
-        assert m.keypad.press(key)
-        t_rel = m.tdma_ticks + 30
-        t_end = m.tdma_ticks + wait_ticks
-        released = False
-        while m.tdma_ticks < t_end:
+    ) as m:
+        skipper = BootAnimSkipper(m)
+        while "EntryScrnSimErrorScreen" not in m.milestones_hit and m.total_steps < 100_000_000:
             ok, _ = m.step_slice(250_000)
             assert ok, m.diag.fatal_error
             skipper.step()
-            if not released and m.tdma_ticks >= t_rel:
-                assert m.keypad.release(key)
-                released = True
 
-    tap("LSK", 160)   # Main menu
-    tap("UP", 80)
-    tap("OK", 200)    # 通讯记录 (triggers SIM error popup + tone)
-    tap("RSK", 120)
-    tap("DOWN", 80)
-    tap("LEFT", 80)
-    assert m.diag.fatal_error is None
-    assert m.hooks.hit_counts.get("KT_StopAndWait", 0) >= 1 or m.hooks.hit_counts.get("KT_Stop", 0) >= 1
+        def tap(key: str, wait_ticks: int = 160) -> None:
+            assert m.keypad.press(key)
+            t_rel = m.tdma_ticks + 30
+            t_end = m.tdma_ticks + wait_ticks
+            released = False
+            while m.tdma_ticks < t_end:
+                ok, _ = m.step_slice(250_000)
+                assert ok, m.diag.fatal_error
+                skipper.step()
+                if not released and m.tdma_ticks >= t_rel:
+                    assert m.keypad.release(key)
+                    released = True
+
+        tap("LSK", 160)   # Main menu
+        tap("UP", 80)
+        tap("OK", 200)    # 通讯记录 (triggers SIM error popup + tone)
+        tap("RSK", 120)
+        tap("DOWN", 80)
+        tap("LEFT", 80)
+        assert m.diag.fatal_error is None
+        assert m.hooks.hit_counts.get("KT_StopAndWait", 0) >= 1 or m.hooks.hit_counts.get("KT_Stop", 0) >= 1
 
 
-def test_boot_with_virtual_sim_and_sd_card(tmp_path: Path) -> None:
+def test_boot_with_virtual_sim_and_sd_card(tmp_path: Path, firmware_dir: Path) -> None:
     sd_src = tmp_path / "sd_src"
     (sd_src / "系统文件" / "Englishto").mkdir(parents=True)
     pn_payload = b"PNQ_TEST_DATA_" * 32
@@ -432,14 +430,13 @@ def test_boot_with_virtual_sim_and_sd_card(tmp_path: Path) -> None:
         sectors_per_cluster=4,
     )
 
-    m = MT6235Machine(
-        FW_DIR,
+    with MT6235Machine(
+        firmware_dir,
         disk_path=tmp_path / "sim_sd_nand.img",
         sd_path=sd_img,
         enable_sd=True,
         enable_virtual_sim=True,
-    )
-    try:
+    ) as m:
         skipper = BootAnimSkipper(m)
         while "EntryIdleScreen" not in m.milestones_hit and m.total_steps < 120_000_000:
             ok, _ = m.step_slice(250_000)
@@ -493,12 +490,9 @@ def test_boot_with_virtual_sim_and_sd_card(tmp_path: Path) -> None:
         tap("UP", 80)
         tap("OK", 200)
         assert m.diag.fatal_error is None
-    finally:
-        if m.sd_disk is not None:
-            m.sd_disk.close()
 
 
-def test_audio_decoders_midi_imelody_and_loop_styles() -> None:
+def test_audio_decoders_midi_imelody_and_loop_styles(firmware_dir: Path) -> None:
     imy = b"BEGIN:IMELODY\r\nVERSION:1.2\r\nBEAT:120\r\nMELODY:*4c3d3e3f3g2\r\nEND:IMELODY\r\n"
     imy_wav = synthesize_imelody_to_wav(imy)
     assert imy_wav is not None
@@ -508,7 +502,7 @@ def test_audio_decoders_midi_imelody_and_loop_styles() -> None:
     assert max(abs(s) for s in samples) > 1000
     assert decode_media_to_wav(imy) is not None
 
-    sec_rom = (FW_DIR / "SECONDARY_ROM").read_bytes()
+    sec_rom = (firmware_dir / "SECONDARY_ROM").read_bytes()
     midi_off = 0xAAD65A - SECONDARY_ROM_OFFSET
     midi_bytes = sec_rom[midi_off : midi_off + 0x123B]
     assert midi_bytes.startswith(b"MThd")
@@ -527,66 +521,66 @@ def test_audio_decoders_midi_imelody_and_loop_styles() -> None:
     assert _repeats_to_loops(3) == 2
 
 
-def test_game_bgm_sfx_no_crash_and_audio_events(tmp_path: Path) -> None:
-    m = MT6235Machine(
-        FW_DIR,
+def test_game_bgm_sfx_no_crash_and_audio_events(tmp_path: Path, firmware_dir: Path) -> None:
+    with MT6235Machine(
+        firmware_dir,
         disk_path=tmp_path / "game_audio_nand.img",
         enable_sd=False,
         enable_virtual_sim=True,
-    )
-    skipper = BootAnimSkipper(m)
-    while "EntryIdleScreen" not in m.milestones_hit and m.total_steps < 120_000_000:
-        ok, _ = m.step_slice(250_000)
-        assert ok, m.diag.fatal_error
-        skipper.step()
-
-    def wait_ticks(ticks: int) -> None:
-        t_end = m.tdma_ticks + ticks
-        while m.tdma_ticks < t_end:
+    ) as m:
+        skipper = BootAnimSkipper(m)
+        while "EntryIdleScreen" not in m.milestones_hit and m.total_steps < 120_000_000:
             ok, _ = m.step_slice(250_000)
             assert ok, m.diag.fatal_error
             skipper.step()
 
-    def tap(key: str, post_ticks: int = 120) -> None:
-        assert m.keypad.press(key)
-        wait_ticks(25)
-        assert m.keypad.release(key)
-        wait_ticks(post_ticks)
+        def wait_ticks(ticks: int) -> None:
+            t_end = m.tdma_ticks + ticks
+            while m.tdma_ticks < t_end:
+                ok, _ = m.step_slice(250_000)
+                assert ok, m.diag.fatal_error
+                skipper.step()
 
-    wait_ticks(60)
-    # Main menu -> 娱乐 -> 游戏 tab -> 游戏设置 -> enable 背景音效 & 音效
-    tap("LSK", 140)
-    tap("DOWN", 60)
-    tap("DOWN", 60)
-    tap("LEFT", 60)
-    tap("OK", 140)
-    tap("RIGHT", 100)
-    tap("UP", 60)
-    tap("OK", 140)
-    tap("RIGHT", 60)
-    tap("DOWN", 60)
-    tap("RIGHT", 60)
-    tap("OK", 420)  # Save popup auto-dismisses back to 游戏 list
+        def tap(key: str, post_ticks: int = 120) -> None:
+            assert m.keypad.press(key)
+            wait_ticks(25)
+            assert m.keypad.release(key)
+            wait_ticks(post_ticks)
 
-    # Play 叠方块, exit via RSK x2, then enter 超级圈圈
-    tap("DOWN", 60)
-    tap("OK", 140)
-    tap("OK", 200)
-    tap("UP", 80)
-    tap("RSK", 140)
-    tap("RSK", 140)
-    tap("DOWN", 60)
-    tap("OK", 140)
-    tap("OK", 200)
+        wait_ticks(60)
+        # Main menu -> 娱乐 -> 游戏 tab -> 游戏设置 -> enable 背景音效 & 音效
+        tap("LSK", 140)
+        tap("DOWN", 60)
+        tap("DOWN", 60)
+        tap("LEFT", 60)
+        tap("OK", 140)
+        tap("RIGHT", 100)
+        tap("UP", 60)
+        tap("OK", 140)
+        tap("RIGHT", 60)
+        tap("DOWN", 60)
+        tap("RIGHT", 60)
+        tap("OK", 420)  # Save popup auto-dismisses back to 游戏 list
 
-    assert m.diag.fatal_error is None
-    assert m.cirq.raised_counts.get(40, 0) > 0
-    assert any(ev.startswith("MMA_Open(") for ev in m.audio.events)
-    assert any(ev.startswith("MMA_Play(") for ev in m.audio.events)
-    assert any(ev.startswith("MMA_Stop(") for ev in m.audio.events)
+        # Play 叠方块, exit via RSK x2, then enter 超级圈圈
+        tap("DOWN", 60)
+        tap("OK", 140)
+        tap("OK", 200)
+        tap("UP", 80)
+        tap("RSK", 140)
+        tap("RSK", 140)
+        tap("DOWN", 60)
+        tap("OK", 140)
+        tap("OK", 200)
+
+        assert m.diag.fatal_error is None
+        assert m.cirq.raised_counts.get(40, 0) > 0
+        assert any(ev.startswith("MMA_Open(") for ev in m.audio.events)
+        assert any(ev.startswith("MMA_Play(") for ev in m.audio.events)
+        assert any(ev.startswith("MMA_Stop(") for ev in m.audio.events)
 
 
-def test_english_hall_stale_c_drive_redirect_to_sd(tmp_path: Path) -> None:
+def test_english_hall_stale_c_drive_redirect_to_sd(tmp_path: Path, firmware_dir: Path) -> None:
     sd_src = tmp_path / "sd_eng_src"
     (sd_src / "系统文件" / "Englishto").mkdir(parents=True)
     (sd_src / "系统文件" / "Englishto" / "dzd.cfg").write_bytes(b"[CFG]\r\n")
@@ -601,14 +595,13 @@ def test_english_hall_stale_c_drive_redirect_to_sd(tmp_path: Path) -> None:
         sectors_per_cluster=4,
     )
 
-    m = MT6235Machine(
-        FW_DIR,
+    with MT6235Machine(
+        firmware_dir,
         disk_path=tmp_path / "eng_nand.img",
         sd_path=sd_img,
         enable_sd=True,
         enable_virtual_sim=True,
-    )
-    try:
+    ) as m:
         get_drv_addr = m.syms.get("mmi_langln_util_get_drive")
         ctx_ptr_addr = m.syms.get("g_langln_context_p")
         assert get_drv_addr is not None and ctx_ptr_addr is not None
@@ -654,9 +647,6 @@ def test_english_hall_stale_c_drive_redirect_to_sd(tmp_path: Path) -> None:
         ctx_after = struct.unpack("<I", bytes(m.uc.mem_read(ctx_ptr_addr, 4)))[0]
         assert ctx_after != 0
         assert bytes(m.uc.mem_read(ctx_after + 0x93BE, 1)) == b"E"
-    finally:
-        if m.sd_disk is not None:
-            m.sd_disk.close()
 
 
 def test_play_media_file_portion_uses_millisecond_range() -> None:
@@ -699,18 +689,17 @@ def test_play_media_file_portion_uses_millisecond_range() -> None:
     assert calls[1][2:4] == (600, 0)
 
 
-def test_virtual_sim_disabled_by_default(tmp_path: Path, monkeypatch) -> None:
+def test_virtual_sim_disabled_by_default(tmp_path: Path, monkeypatch, firmware_dir: Path) -> None:
     import inspect
     import sys
+
+    monkeypatch.setenv("MTK6235_CONFIG", "")
 
     sig = inspect.signature(MT6235Machine.__init__)
     assert sig.parameters["enable_virtual_sim"].default is False
 
-    m = MT6235Machine(FW_DIR, disk_path=tmp_path / "default_sim_nand.img", enable_sd=False)
-    try:
+    with MT6235Machine(firmware_dir, disk_path=tmp_path / "default_sim_nand.img", enable_sd=False) as m:
         assert m.virtual_sim is None
-    finally:
-        m.disk.flush()
 
     captured: dict[str, object] = {}
 
@@ -742,8 +731,8 @@ def test_virtual_sim_disabled_by_default(tmp_path: Path, monkeypatch) -> None:
             self.total_steps = 0
             self.irq_injected_count = 0
 
-        def run(self, max_steps: int = 0) -> None:
-            del max_steps
+        def run(self, max_steps: int = 0, slice_size: int = 250_000) -> None:
+            del max_steps, slice_size
 
         def status_summary(self) -> str:
             return "ok"
@@ -751,13 +740,13 @@ def test_virtual_sim_disabled_by_default(tmp_path: Path, monkeypatch) -> None:
     import run as run_mod
 
     monkeypatch.setattr(run_mod, "MT6235Machine", _FakeMachine)
-    monkeypatch.setattr(sys, "argv", ["run.py", "--firmware", str(FW_DIR), "--headless", "--max-steps", "10"])
+    monkeypatch.setattr(sys, "argv", ["run.py", "--firmware", str(firmware_dir), "--headless", "--max-steps", "10"])
     assert run_mod.main() == 0
     assert captured["kwargs"]["enable_virtual_sim"] is False
 
     captured.clear()
     monkeypatch.setattr(
-        sys, "argv", ["run.py", "--firmware", str(FW_DIR), "--headless", "--max-steps", "10", "--virtual-sim"]
+        sys, "argv", ["run.py", "--firmware", str(firmware_dir), "--headless", "--max-steps", "10", "--virtual-sim"]
     )
     assert run_mod.main() == 0
     assert captured["kwargs"]["enable_virtual_sim"] is True

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from unicorn import Uc
 from unicorn.arm_const import UC_ARM_REG_R0
 
+from ..config.schema import SimConfig
 from ..symbols import SymbolTable
 from .hooks import HookManager
 
@@ -24,10 +25,21 @@ _MSG_ID_GMMREG_ATTACH_CNF = 0x0750
 _MSG_ID_GMMREG_CELL_INFO_UPDATE_IND = 0x0757
 _MSG_ID_RRM_RAC_POWER_LEVEL_IND = 0x0764
 
-# China Mobile PLMN "46000" encoded in 3GPP plmn_id_struct (mcc1, mcc2, mnc3=0x0F, mnc1, mnc2, mcc3)
-_PLMN_CHINA_MOBILE = bytes([6, 4, 0x0F, 0, 0, 0])
-# cell_info_and_rat_struct (12 bytes): plmn_id[6] + lac[2] + rac(u8) + rat(u8) + cell_id(u16 LE)
-_CELL_INFO_CHINA_MOBILE = _PLMN_CHINA_MOBILE + struct.pack("<BBBBH", 0x00, 0x01, 0x00, 0x00, 0x0001)
+
+def _encode_plmn(plmn: str) -> bytes:
+    digits = [int(c) for c in plmn.strip() if c.isdigit()]
+    if len(digits) == 5:
+        mcc1, mcc2, mcc3, mnc1, mnc2 = digits
+        mnc3 = 0x0F
+    elif len(digits) == 6:
+        mcc1, mcc2, mcc3, mnc1, mnc2, mnc3 = digits
+    else:
+        return bytes([6, 4, 0x0F, 0, 0, 0])
+    return bytes([mcc2, mcc1, mnc3, mnc1, mnc2, mcc3])
+
+
+# China Mobile PLMN "46000" encoded in 3GPP plmn_id_struct (mcc2, mcc1, mnc3=0x0F, mnc1, mnc2, mcc3)
+_PLMN_CHINA_MOBILE = _encode_plmn("46000")
 
 
 @dataclass
@@ -38,18 +50,22 @@ class _SimEf:
 
 
 class VirtualSimCard:
-    """Standard GSM 11.11 / TS 51.011 virtual SIM card (CHV1 disabled, China Mobile test IMSI)."""
+    """Standard GSM 11.11 / TS 51.011 virtual SIM card (CHV1 disabled, configurable IMSI/SPN)."""
 
-    def __init__(self) -> None:
+    def __init__(self, config: SimConfig | None = None) -> None:
+        cfg = config or SimConfig()
+        iccid_bytes = bytearray.fromhex(cfg.iccid)
+        imsi_bytes = bytearray.fromhex(cfg.imsi)
+        spn_ascii = cfg.spn.encode("ascii", errors="ignore")[:16].ljust(16, b"\xff")
         self.efs: dict[int, _SimEf] = {
-            0x2FE2: _SimEf(0, bytearray.fromhex("98680012345678901234")),  # EF_ICCID
+            0x2FE2: _SimEf(0, iccid_bytes),  # EF_ICCID
             0x2F05: _SimEf(0, bytearray(b"zh\xff\xff\xff\xff")),  # EF_ELP
             0x6F05: _SimEf(0, bytearray(b"\x01\x00\xff\xff")),  # EF_LP
-            0x6F07: _SimEf(0, bytearray.fromhex("084906001234567890")),  # EF_IMSI (46000...)
+            0x6F07: _SimEf(0, imsi_bytes),  # EF_IMSI
             0x6FAE: _SimEf(0, bytearray(b"\x03")),  # EF_PHASE (Phase 2+)
             0x6F38: _SimEf(0, bytearray.fromhex("ff3fff3f000000000000")),  # EF_SST
             0x6FAD: _SimEf(0, bytearray.fromhex("00000002")),  # EF_AD (MNC len=2)
-            0x6F46: _SimEf(0, bytearray([0x00]) + bytearray(b"BBK SIM".ljust(16, b"\xff"))),  # EF_SPN
+            0x6F46: _SimEf(0, bytearray([0x00]) + bytearray(spn_ascii)),  # EF_SPN
             0x6F7E: _SimEf(0, bytearray.fromhex("ffffffff64f00000010000")),  # EF_LOCI
             0x6F7B: _SimEf(0, bytearray(b"\xff" * 12)),  # EF_FPLMN
             0x6F74: _SimEf(0, bytearray(b"\xff" * 16)),  # EF_BCCH
@@ -179,9 +195,13 @@ def install_virtual_sim_hooks(
     syms: SymbolTable,
     *,
     ilm_injector: GuestIlmInjector | None = None,
+    config: SimConfig | None = None,
 ) -> VirtualSimCard:
     """Hook L1sim_* and RAC attach API so MAUI boots with a ready virtual GSM SIM + full signal."""
-    sim = VirtualSimCard()
+    cfg = config or SimConfig()
+    sim = VirtualSimCard(cfg)
+    cell_info = _encode_plmn(cfg.plmn) + struct.pack("<BBBBH", 0x00, 0x01, 0x00, 0x00, 0x0001)
+    rssi_level = max(0, min(63, int(cfg.rssi_level)))
 
     def _l1sim_reset_all(uc: Uc, _a: int) -> int:
         req_volt, res_volt_ptr, info_ptr, _ = hooks.read_args4(uc)
@@ -220,14 +240,14 @@ def install_virtual_sim_hooks(
         sim.attach_count += 1
         if ilm_injector is None:
             return None
-        # 1. Cell info with PLMN 46000 (China Mobile) + EGPRS supported (+16 = 1)
-        cell_payload = _CELL_INFO_CHINA_MOBILE + bytes([1, 0, 0, 0])
+        # 1. Cell info with configured PLMN + EGPRS supported (+16 = 1)
+        cell_payload = cell_info + bytes([1, 0, 0, 0])
         ilm_injector.enqueue(_MOD_MM, _MOD_RAC, _GMMREG_SAP, _MSG_ID_GMMREG_CELL_INFO_UPDATE_IND, cell_payload)
         # 2. Attach confirmation (CS + PS attached, full service)
-        attach_payload = bytes([cnf_attach_type, 0]) + _CELL_INFO_CHINA_MOBILE
+        attach_payload = bytes([cnf_attach_type, 0]) + cell_info
         ilm_injector.enqueue(_MOD_MM, _MOD_RAC, _GMMREG_SAP, _MSG_ID_GMMREG_ATTACH_CNF, attach_payload)
-        # 3. Strong RSSI signal level (rx_level=28 -> 100%, 5 bars)
-        rssi_payload = bytes([28, 0, 1, 0])
+        # 3. RSSI signal level (rx_level=28 -> 100%, 5 bars)
+        rssi_payload = bytes([rssi_level, 0, 1, 0])
         ilm_injector.enqueue(_MOD_MM, _MOD_RAC, _GMMREG_SAP, _MSG_ID_RRM_RAC_POWER_LEVEL_IND, rssi_payload)
         return None
 

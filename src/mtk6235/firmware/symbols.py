@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 
-
 _SYM_LINE_RE = re.compile(r"^0x([0-9a-fA-F]+)\s+(\S+)\s+(.+)$")
 
 

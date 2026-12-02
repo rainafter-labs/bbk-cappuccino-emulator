@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import copy
 import ctypes
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Self
 
 from unicorn import UC_ARCH_ARM, UC_MODE_ARM, UC_PROT_ALL, Uc, UcError
 from unicorn.arm_const import (
@@ -13,30 +14,29 @@ from unicorn.arm_const import (
     UC_CPU_ARM_926,
 )
 
+from ..config.schema import EmulatorConfig
+from ..firmware.loader import LoadedFirmware, load_firmware_images, resolve_factory_archive
+from ..firmware.symbols import SymbolTable
+from ..hle.audio import AudioController, install_audio_hooks
+from ..hle.boot_mmu import install_boot_mmu_hooks
+from ..hle.camera import CameraController, install_camera_hooks
+from ..hle.hooks import HookManager
+from ..hle.ilm import HLE_TRAMPOLINE_BASE, HLE_TRAMPOLINE_SIZE, GuestIlmInjector
+from ..hle.network import HostNetworkBridge, install_network_hooks
+from ..hle.storage_fdm5 import install_fdm5_hooks, install_sd_card_hooks
+from ..hle.virtual_sim import VirtualSimCard, install_virtual_sim_hooks
+from ..mmio.bus import MmioBus
+from ..mmio.cirq import CirqDevice
+from ..mmio.dsp_idma import DspIdmaDevice, ShareDspDevice
+from ..mmio.keypad import KeypadDevice
+from ..mmio.lcd import LcdDevice
+from ..mmio.sim import SimDevice
+from ..mmio.system import create_system_devices
+from ..mmio.timer import GptDevice, RtcDevice, TdmaBaseDevice
+from ..storage.disks import VirtualBlockDisk, VirtualNandDisk
+from ..storage.fat16 import read_fat16_file_from_disk
+from ..storage.images import build_nand_fat_image, build_sd_fat_image
 from .diagnostics import Diagnostics, format_regs
-from .hle.audio import AudioController, install_audio_hooks
-from .hle.boot_mmu import install_boot_mmu_hooks
-from .hle.camera import CameraController, install_camera_hooks
-from .hle.hooks import HookManager
-from .hle.ilm import HLE_TRAMPOLINE_BASE, HLE_TRAMPOLINE_SIZE, GuestIlmInjector
-from .hle.network import HostNetworkBridge, install_network_hooks
-from .hle.storage_fdm5 import VirtualBlockDisk, VirtualNandDisk, install_fdm5_hooks, install_sd_card_hooks
-from .hle.virtual_sim import VirtualSimCard, install_virtual_sim_hooks
-from .mmio.bus import MmioBus
-from .mmio.cirq import CirqDevice
-from .mmio.dsp_idma import DspIdmaDevice, ShareDspDevice
-from .mmio.keypad import KeypadDevice
-from .mmio.lcd import LcdDevice
-from .mmio.sim import SimDevice
-from .mmio.system import create_system_devices
-from .mmio.timer import GptDevice, RtcDevice, TdmaBaseDevice
-from .storage.mkdisk import (
-    DEFAULT_SD_PACK_DIR,
-    build_nand_fat_image,
-    build_sd_fat_image,
-    read_fat16_file_from_disk,
-)
-from .symbols import SymbolTable
 
 RAM_32MB = 32 * 1024 * 1024
 SECONDARY_ROM_OFFSET = 0x0051BB44
@@ -73,8 +73,9 @@ class MT6235Machine:
 
     def __init__(
         self,
-        firmware_dir: str | Path,
+        firmware_dir: str | Path | EmulatorConfig | None = None,
         *,
+        config: EmulatorConfig | None = None,
         disk_path: str | Path | None = None,
         sd_path: str | Path | None = None,
         sd_pack_dir: str | Path | None = None,
@@ -89,63 +90,106 @@ class MT6235Machine:
         dump_fb: str | Path | None = None,
         on_frame: Callable[[bytes], None] | None = None,
     ) -> None:
-        self.firmware_dir = Path(firmware_dir)
-        self._dump_fb = dump_fb
-        self._on_frame = on_frame
-        self.syms = SymbolTable.from_file(self.firmware_dir / "i518B_C_4.08.sym")
-
-        explicit_disk = disk_path is not None
-        if disk_path is None:
-            disk_path = self.firmware_dir.parent / "nand_fat.img"
-        disk_path = Path(disk_path)
-        if not disk_path.exists():
-            rar = self.firmware_dir / "i518B_C_4.08.rar"
-            build_nand_fat_image(disk_path, rar_path=rar if rar.exists() else None)
-        self.disk = VirtualNandDisk(disk_path)
-
-        self.sd_disk: VirtualBlockDisk | None = None
-        if enable_sd:
-            resolved_sd: Path | None = None
-            resolved_pack: Path | None = Path(sd_pack_dir) if sd_pack_dir is not None else None
+        using_config = isinstance(firmware_dir, EmulatorConfig) or config is not None
+        if isinstance(firmware_dir, EmulatorConfig):
+            cfg = copy.deepcopy(firmware_dir)
+        elif config is not None:
+            cfg = copy.deepcopy(config)
+            if firmware_dir is not None:
+                cfg.firmware.dir = Path(firmware_dir)
+        else:
+            cfg = EmulatorConfig()
+            if firmware_dir is not None:
+                cfg.firmware.dir = Path(firmware_dir)
+            if disk_path is not None:
+                cfg.storage.nand.image_path = Path(disk_path)
             if sd_path is not None:
-                resolved_sd = Path(sd_path)
-                if not resolved_sd.exists() and resolved_pack is not None and resolved_pack.exists():
-                    print(f"[SD] Building virtual TF card image at {resolved_sd} from {resolved_pack}...")
-                    build_sd_fat_image(resolved_sd, pack_dir=resolved_pack)
-            elif not explicit_disk:
-                resolved_sd = self.firmware_dir.parent / "sd_card.img"
-                if resolved_pack is None:
-                    local_pack = self.firmware_dir.parent / "sd_pack"
-                    if local_pack.exists():
-                        resolved_pack = local_pack
-                    elif DEFAULT_SD_PACK_DIR.exists():
-                        resolved_pack = DEFAULT_SD_PACK_DIR
-                if not resolved_sd.exists() and resolved_pack is not None and resolved_pack.exists():
-                    print(f"[SD] Building 320 MiB virtual TF card image at {resolved_sd} from {resolved_pack}...")
-                    build_sd_fat_image(resolved_sd, pack_dir=resolved_pack)
-            if resolved_sd is not None and resolved_sd.exists():
+                cfg.storage.sd.image_path = Path(sd_path)
+            elif disk_path is not None and sd_pack_dir is None:
+                # Preserve test/caller isolation when an explicit temporary NAND disk is given without an SD path.
+                enable_sd = False
+            if sd_pack_dir is not None:
+                cfg.storage.sd.pack_dir = Path(sd_pack_dir)
+            cfg.storage.sd.enabled = enable_sd
+            cfg.sim.enabled = enable_virtual_sim
+            cfg.audio.enabled = enable_audio
+            cfg.camera.enabled = enable_camera
+            cfg.camera.device = camera_device
+            cfg.network.enabled = enable_net
+            cfg.network.https_proxy = enable_https_proxy
+            cfg.runtime.trace_mmio = trace_mmio
+            if dump_fb is not None:
+                cfg.runtime.dump_fb_dir = Path(dump_fb)
+
+        self.config = cfg
+        self._closed = False
+        self._dump_fb = cfg.runtime.dump_fb_dir if using_config else (dump_fb or cfg.runtime.dump_fb_dir)
+        self._on_frame = on_frame
+
+        loaded_fw = load_firmware_images(cfg.firmware)
+        self.firmware_dir = loaded_fw.firmware_dir
+        self._ram_size = loaded_fw.ram_size
+        self._dp0_size = loaded_fw.demand_paging_size
+        self._secondary_rom_offset = loaded_fw.secondary_rom_offset
+        self.syms = SymbolTable.from_file(loaded_fw.symbols_path)
+
+        nand_cfg = cfg.storage.nand
+        nand_path = Path(disk_path) if disk_path is not None else Path(nand_cfg.image_path)
+        if not nand_path.exists():
+            if not nand_cfg.auto_build:
+                raise FileNotFoundError(f"NAND FAT image not found and auto_build disabled: {nand_path}")
+            archive = nand_cfg.factory_archive or resolve_factory_archive(self.firmware_dir)
+            build_nand_fat_image(
+                nand_path,
+                archive_path=archive,
+                config_dir=nand_cfg.factory_config_dir,
+                extra_dir=nand_cfg.extra_dir,
+                unrar_bin=nand_cfg.unrar_bin,
+            )
+        self.disk = VirtualNandDisk(nand_path)
+
+        sd_cfg = cfg.storage.sd
+        self.sd_disk: VirtualBlockDisk | None = None
+        if sd_cfg.enabled:
+            resolved_sd = Path(sd_path) if sd_path is not None else Path(sd_cfg.image_path)
+            resolved_pack = Path(sd_pack_dir) if sd_pack_dir is not None else sd_cfg.pack_dir
+            if not resolved_sd.exists() and sd_cfg.auto_build:
+                has_pack = resolved_pack is not None and resolved_pack.exists()
+                has_extra = sd_cfg.extra_tree is not None and sd_cfg.extra_tree.exists()
+                if has_pack or has_extra:
+                    print(f"[SD] Building virtual TF card image at {resolved_sd}...")
+                    build_sd_fat_image(
+                        resolved_sd,
+                        pack_dir=resolved_pack,
+                        extra_tree=sd_cfg.extra_tree,
+                        pack_mappings=sd_cfg.pack_mappings,
+                        total_sectors=sd_cfg.total_sectors,
+                        sectors_per_cluster=sd_cfg.sectors_per_cluster,
+                    )
+            if resolved_sd.exists():
                 self.sd_disk = VirtualBlockDisk(resolved_sd)
 
         self.uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
         self.uc.ctl_set_cpu_model(UC_CPU_ARM_926)
 
         # Keep ctypes buffers alive on self for the entire lifetime of Uc.
-        self._ram_buf = ctypes.create_string_buffer(RAM_32MB)
-        self._dp0_buf = ctypes.create_string_buffer(DEMAND_PAGING_SIZE)
+        self._ram_buf = ctypes.create_string_buffer(self._ram_size)
+        self._dp0_buf = ctypes.create_string_buffer(self._dp0_size)
         self._sysram_buf = ctypes.create_string_buffer(64 * 1024)
         self._itcm_buf = ctypes.create_string_buffer(64 * 1024)
         self._dtcm_buf = ctypes.create_string_buffer(128 * 1024)
 
         self._map_memory()
-        self._load_firmware()
+        self._load_firmware(loaded_fw)
 
         self.hooks = HookManager(self.uc)
         self.diag = Diagnostics(self.uc, self.syms, self.hooks)
         self.diag.install()
 
-        self.apb_bus = MmioBus(0x80000000, 0x06000000, trace=trace_mmio)
-        self.lcd_bus = MmioBus(0x90000000, 0x00010000, trace=trace_mmio)
-        self.share_bus = MmioBus(0xA0000000, 0x02000000, trace=trace_mmio)
+        mmio_trace = cfg.runtime.trace_mmio
+        self.apb_bus = MmioBus(0x80000000, 0x06000000, trace=mmio_trace)
+        self.lcd_bus = MmioBus(0x90000000, 0x00010000, trace=mmio_trace)
+        self.share_bus = MmioBus(0xA0000000, 0x02000000, trace=mmio_trace)
         self._dsp_idma_hi = ctypes.create_string_buffer(0x02000000)
         self.uc.mem_map_ptr(0xA2000000, 0x02000000, UC_PROT_ALL, ctypes.addressof(self._dsp_idma_hi))
         self._register_devices()
@@ -158,18 +202,23 @@ class MT6235Machine:
         install_fdm5_hooks(self.hooks, self.syms, self.disk, enable_sd=(self.sd_disk is not None))
         if self.sd_disk is not None:
             install_sd_card_hooks(self.hooks, self.syms, self.sd_disk, read_guest_file=self.read_guest_file)
-        if enable_net:
-            enable_virtual_sim = True
+
+        effective_net = bool(cfg.network.enabled)
+        effective_vsim = bool(cfg.sim.enabled or effective_net)
         self.virtual_sim: VirtualSimCard | None = (
-            install_virtual_sim_hooks(self.hooks, self.syms, ilm_injector=self.ilm_injector)
-            if enable_virtual_sim
+            install_virtual_sim_hooks(
+                self.hooks, self.syms, ilm_injector=self.ilm_injector, config=cfg.sim
+            )
+            if effective_vsim
             else None
         )
+        effective_audio = bool(cfg.audio.enabled) if cfg.audio.enabled is not None else False
         self.audio: AudioController = install_audio_hooks(
             self.hooks,
             self.syms,
             self.read_guest_file,
-            enable_audio=enable_audio,
+            enable_audio=effective_audio,
+            config=cfg.audio,
         )
         self.camera: CameraController = install_camera_hooks(
             self.hooks,
@@ -177,16 +226,18 @@ class MT6235Machine:
             self.lcd,
             self.uc,
             ilm_injector=self.ilm_injector,
-            camera_device=camera_device,
-            enable_camera=enable_camera,
+            camera_device=cfg.camera.device,
+            enable_camera=cfg.camera.enabled,
+            config=cfg.camera,
         )
         self.network: HostNetworkBridge = install_network_hooks(
             self.hooks,
             self.syms,
             self.uc,
             self.ilm_injector,
-            enable_net=enable_net,
-            enable_https_proxy=enable_https_proxy,
+            enable_net=effective_net,
+            enable_https_proxy=cfg.network.https_proxy,
+            config=cfg.network,
         )
 
         self.pc = 0x00000000
@@ -200,6 +251,38 @@ class MT6235Machine:
         self.milestones_hit: list[str] = []
         self._itcm_milestones: list[tuple[str, int, bool]] = []
         self._install_milestones()
+
+    @classmethod
+    def from_config(
+        cls,
+        config: EmulatorConfig,
+        *,
+        on_frame: Callable[[bytes], None] | None = None,
+    ) -> MT6235Machine:
+        """Instantiate an MT6235Machine directly from an EmulatorConfig."""
+        return cls(config=config, on_frame=on_frame)
+
+    def close(self) -> None:
+        """Idempotently shut down background HLE resources and flush virtual disks."""
+        if self._closed:
+            return
+        self._closed = True
+        if getattr(self, "network", None) is not None:
+            self.network.shutdown()
+        if getattr(self, "camera", None) is not None:
+            self.camera.shutdown()
+        if getattr(self, "audio", None) is not None:
+            self.audio.shutdown()
+        if getattr(self, "disk", None) is not None:
+            self.disk.close()
+        if getattr(self, "sd_disk", None) is not None:
+            self.sd_disk.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
+        self.close()
 
     @property
     def virtual_time_s(self) -> float:
@@ -279,7 +362,6 @@ class MT6235Machine:
                 continue
             is_thumb = sym.kind == "T"
             if sym.addr >= 0x50000000:
-                # ITCM is copied from ROM by INT_InitRegions; defer traps until INC_Initialize.
                 self._itcm_milestones.append((name, sym.addr, is_thumb))
             else:
                 self._register_milestone_trap(name, sym.addr, is_thumb)
@@ -290,7 +372,6 @@ class MT6235Machine:
                 self._register_milestone_trap(name, addr, is_thumb)
         self._itcm_milestones.clear()
 
-        # IdleTask (0x50000ef0) enters its IRQ-enabled idle wait loop at +0x1a (0x50000f0a).
         idle_addr = self.syms.get("IdleTask")
         if idle_addr is not None:
             yield_pc = (idle_addr & ~1) + 0x1A
@@ -312,36 +393,37 @@ class MT6235Machine:
 
     def _map_memory(self) -> None:
         ram_ptr = ctypes.addressof(self._ram_buf)
-        # Dual-alias 32MB LPSDRAM: PA (0x00000000) and Cached VA (0xF0000000) share backing RAM
-        self.uc.mem_map_ptr(0x00000000, RAM_32MB, UC_PROT_ALL, ram_ptr)
-        self.uc.mem_map_ptr(0xF0000000, RAM_32MB, UC_PROT_ALL, ram_ptr)
+        self.uc.mem_map_ptr(0x00000000, self._ram_size, UC_PROT_ALL, ram_ptr)
+        self.uc.mem_map_ptr(0xF0000000, self._ram_size, UC_PROT_ALL, ram_ptr)
 
-        # DEMAND_PAGING_ROM0 pre-mapped at 0xF2000000 (eliminates NAND swap-in overhead)
-        self.uc.mem_map_ptr(DEMAND_PAGING_BASE, DEMAND_PAGING_SIZE, UC_PROT_ALL, ctypes.addressof(self._dp0_buf))
+        self.uc.mem_map_ptr(DEMAND_PAGING_BASE, self._dp0_size, UC_PROT_ALL, ctypes.addressof(self._dp0_buf))
 
-        # On-chip SRAM / TCM (SysRAM dual-aliased at PA 0x40000000 and cached VA 0xF8000000)
         sysram_ptr = ctypes.addressof(self._sysram_buf)
         self.uc.mem_map_ptr(0x40000000, 64 * 1024, UC_PROT_ALL, sysram_ptr)
         self.uc.mem_map_ptr(0xF8000000, 64 * 1024, UC_PROT_ALL, sysram_ptr)
         self.uc.mem_map_ptr(0x50000000, 64 * 1024, UC_PROT_ALL, ctypes.addressof(self._itcm_buf))
         self.uc.mem_map_ptr(0x50100000, 128 * 1024, UC_PROT_ALL, ctypes.addressof(self._dtcm_buf))
 
-        # UART VFIFO / RMMI DMA ring buffer window (prevents unmapped write faults on AT output)
         self._uart_vfifo_buf = ctypes.create_string_buffer(64 * 1024)
         self.uc.mem_map_ptr(0x61000000, 64 * 1024, UC_PROT_ALL, ctypes.addressof(self._uart_vfifo_buf))
 
-        # HLE scratch/trampoline page for injecting Nucleus ILMs from IdleTask
         self._trampoline_buf = ctypes.create_string_buffer(HLE_TRAMPOLINE_SIZE)
-        self.uc.mem_map_ptr(HLE_TRAMPOLINE_BASE, HLE_TRAMPOLINE_SIZE, UC_PROT_ALL, ctypes.addressof(self._trampoline_buf))
+        self.uc.mem_map_ptr(
+            HLE_TRAMPOLINE_BASE, HLE_TRAMPOLINE_SIZE, UC_PROT_ALL, ctypes.addressof(self._trampoline_buf)
+        )
 
-    def _load_firmware(self) -> None:
-        rom_bytes = (self.firmware_dir / "ROM").read_bytes()
-        sec_bytes = (self.firmware_dir / "SECONDARY_ROM").read_bytes()
-        dp0_bytes = (self.firmware_dir / "DEMAND_PAGING_ROM0").read_bytes()
-
-        ctypes.memmove(ctypes.addressof(self._ram_buf), rom_bytes, len(rom_bytes))
-        ctypes.memmove(ctypes.addressof(self._ram_buf) + SECONDARY_ROM_OFFSET, sec_bytes, len(sec_bytes))
-        ctypes.memmove(ctypes.addressof(self._dp0_buf), dp0_bytes, len(dp0_bytes))
+    def _load_firmware(self, loaded_fw: LoadedFirmware) -> None:
+        ctypes.memmove(ctypes.addressof(self._ram_buf), loaded_fw.rom, len(loaded_fw.rom))
+        ctypes.memmove(
+            ctypes.addressof(self._ram_buf) + self._secondary_rom_offset,
+            loaded_fw.secondary_rom,
+            len(loaded_fw.secondary_rom),
+        )
+        ctypes.memmove(
+            ctypes.addressof(self._dp0_buf),
+            loaded_fw.demand_paging_rom0,
+            len(loaded_fw.demand_paging_rom0),
+        )
 
     def _advance_timers(self, steps: int) -> None:
         if not self._rtos_started and "TCT_Schedule" in self.milestones_hit:
@@ -352,7 +434,6 @@ class MT6235Machine:
         while self._steps_since_tick >= CTIRQ1_STEP_INTERVAL:
             self._steps_since_tick -= CTIRQ1_STEP_INTERVAL
             self.tdma_ticks += 1
-            # ~4.615ms GSM TDMA frame tick: DSP watchdog ack + SIM + 32kHz tick + CTIRQ1 + GPT tick
             self.dsp_share.on_frame_tick()
             self.sim.on_frame_tick()
             self.tdma.tick_32k(150)
@@ -369,9 +450,8 @@ class MT6235Machine:
         if not self.cirq.has_pending_irq():
             return False
         raw_cpsr = self.uc.reg_read(UC_ARM_REG_CPSR)
-        if raw_cpsr & 0x80:  # CPSR.I set -> IRQs disabled
+        if raw_cpsr & 0x80:
             return False
-        # Sync CPSR.T with self.pc bit 0 (needed if returning from an HLE hook across ARM/Thumb)
         old_cpsr = (raw_cpsr & ~0x20) | (0x20 if (self.pc & 1) else 0)
         old_pc = self.pc & ~1
         self.uc.reg_write(UC_ARM_REG_CPSR, (old_cpsr & ~0x3F) | 0x92)
@@ -380,6 +460,14 @@ class MT6235Machine:
         self.pc = IRQ_VECTOR_ADDR
         self.irq_injected_count += 1
         return True
+
+    def _sync_pc_from_uc(self) -> None:
+        try:
+            raw_pc = self.uc.reg_read(UC_ARM_REG_PC) & ~1
+            thumb = bool(self.uc.reg_read(UC_ARM_REG_CPSR) & 0x20)
+            self.pc = raw_pc | (1 if thumb else 0)
+        except UcError:
+            pass
 
     def step_slice(self, count: int = 50_000) -> tuple[bool, int]:
         """Execute up to `count` instructions; return (ok, estimated_steps_used)."""
@@ -395,15 +483,19 @@ class MT6235Machine:
         except UcError as exc:
             used = 64 if (self.hooks.pending_resume_pc is not None or self.hooks.pending_step_over is not None) else count
             self.total_steps += used
+            self._sync_pc_from_uc()
             if self.diag.fatal_error is None:
                 self.diag.fatal_error = f"UcError at PC=0x{self.pc:08x}: {exc}"
             return False, used
 
         if self.hooks.unhandled_intr is not None:
             intno, intr_pc = self.hooks.unhandled_intr
+            used = 64
+            self.total_steps += used
+            self.pc = intr_pc
             if self.diag.fatal_error is None:
                 self.diag.fatal_error = f"Unhandled interrupt {intno} at PC=0x{intr_pc:08x}"
-            return False, 64
+            return False, used
 
         if self.diag.fatal_error is not None:
             used = 64 if (self.hooks.pending_resume_pc is not None or self.hooks.pending_step_over is not None) else count
@@ -415,6 +507,7 @@ class MT6235Machine:
                 self.pc = self.hooks.complete_step_over()
             except UcError as exc:
                 self.total_steps += 64
+                self._sync_pc_from_uc()
                 if self.diag.fatal_error is None:
                     self.diag.fatal_error = f"UcError during step-over at PC=0x{self.pc:08x}: {exc}"
                 return False, 64
@@ -450,12 +543,9 @@ class MT6235Machine:
 
         used = count
         self.total_steps += used
-        raw_pc = self.uc.reg_read(UC_ARM_REG_PC) & ~1
-        thumb = bool(self.uc.reg_read(UC_ARM_REG_CPSR) & 0x20)
-        self.pc = raw_pc | (1 if thumb else 0)
+        self._sync_pc_from_uc()
         self._advance_timers(used)
 
-        # Fallback idle-loop acceleration (e.g. TCT_Schedule wait loop when not on BKPT)
         if (
             self._rtos_started
             and not self.cirq.has_pending_irq()

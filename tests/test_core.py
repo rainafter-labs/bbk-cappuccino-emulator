@@ -8,6 +8,7 @@ import pytest
 from unicorn import UC_ARCH_ARM, UC_MODE_ARM, UC_PROT_ALL, Uc
 from unicorn.arm_const import UC_ARM_REG_CPSR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1, UC_CPU_ARM_926
 
+from mtk6235.firmware import resolve_symbols_path
 from mtk6235.hle.hooks import HookManager
 from mtk6235.machine import MT6235Machine
 from mtk6235.mmio.dsp_idma import ShareDspDevice
@@ -15,11 +16,8 @@ from mtk6235.mmio.system import SejDevice
 from mtk6235.symbols import SymbolTable
 
 
-FW_DIR = Path(__file__).resolve().parent.parent / "firmware"
-
-
-def test_symbol_table_loads_and_resolves() -> None:
-    syms = SymbolTable.from_file(FW_DIR / "i518B_C_4.08.sym")
+def test_symbol_table_loads_and_resolves(firmware_dir: Path) -> None:
+    syms = SymbolTable.from_file(resolve_symbols_path(firmware_dir))
     assert len(syms) > 70_000
     assert syms.require("INT_Initialize") == 0x000000A8
     assert syms.require("Application_Initialize") == 0x0002B48C
@@ -174,14 +172,65 @@ def test_hook_manager_passthrough_bkpt() -> None:
     assert hooks.hit_counts["pass_add10"] == 2
 
 
-def test_machine_dual_alias_and_dp0_loaded() -> None:
-    m = MT6235Machine(FW_DIR)
-    # Dual-alias test on unused RAM offset in upper 32MB
-    m.uc.mem_write(0x01E00000, b"\xDE\xAD\xBE\xEF")
-    assert bytes(m.uc.mem_read(0xF1E00000, 4)) == b"\xDE\xAD\xBE\xEF"
-    # ROM vector and DEMAND_PAGING_ROM0 loaded
-    assert bytes(m.uc.mem_read(0x00000000, 4)) == b"\x18\xF0\x9F\xE5"
-    assert bytes(m.uc.mem_read(0xF2000000, 4)) == b"\x00\xC0\x9F\xE5"
+def test_machine_dual_alias_and_dp0_loaded(tmp_path: Path, firmware_dir: Path) -> None:
+    with MT6235Machine(firmware_dir, disk_path=tmp_path / "core_nand.img", enable_sd=False) as m:
+        # Dual-alias test on unused RAM offset in upper 32MB
+        m.uc.mem_write(0x01E00000, b"\xDE\xAD\xBE\xEF")
+        assert bytes(m.uc.mem_read(0xF1E00000, 4)) == b"\xDE\xAD\xBE\xEF"
+        # ROM vector and DEMAND_PAGING_ROM0 loaded
+        assert bytes(m.uc.mem_read(0x00000000, 4)) == b"\x18\xF0\x9F\xE5"
+        assert bytes(m.uc.mem_read(0xF2000000, 4)) == b"\x00\xC0\x9F\xE5"
+
+
+def test_unhandled_intr_updates_total_steps_and_run_accounting(tmp_path: Path, firmware_dir: Path) -> None:
+    with MT6235Machine(firmware_dir, disk_path=tmp_path / "intr_nand.img", enable_sd=False) as m:
+        # Place an unhandled BKPT #0 at an unhooked RAM scratch address and jump there.
+        code_addr = 0x01E00100
+        m.uc.mem_write(code_addr, struct.pack("<I", 0xE1200070))  # ARM BKPT #0
+        m.pc = code_addr
+
+        ok, used = m.step_slice(1000)
+        assert ok is False
+        assert used == 64
+        assert m.total_steps == 64
+        assert m.pc == code_addr
+        assert m.diag.fatal_error is not None
+        assert "Unhandled interrupt" in m.diag.fatal_error
+
+        # run() must also advance total_steps consistently when encountering unhandled_intr
+        m.diag.fatal_error = None
+        m.pc = code_addr
+        before = m.total_steps
+        m.run(max_steps=1000, slice_size=250)
+        assert m.total_steps == before + 64
+
+
+def test_machine_context_manager_and_idempotent_close(
+    tmp_path: Path, firmware_dir: Path, base_sd_image: Path
+) -> None:
+    import shutil
+
+    sd_img = tmp_path / "close_sd.img"
+    shutil.copy2(base_sd_image, sd_img)
+    with MT6235Machine(
+        firmware_dir,
+        disk_path=tmp_path / "close_nand.img",
+        sd_path=sd_img,
+        enable_sd=True,
+        enable_camera=True,
+        camera_device="synthetic",
+        enable_net=True,
+    ) as m:
+        assert m.sd_disk is not None
+        assert not m.sd_disk._mm.closed
+        assert m.network.proxy is not None
+
+    assert m._closed is True
+    assert m.sd_disk is not None and m.sd_disk._mm.closed
+    assert m.network._shutting_down is True
+    assert m.camera.powered is False
+    # Calling close() again must be a safe no-op
+    m.close()
 
 
 def test_sej_encrypt_decrypt_passthrough() -> None:

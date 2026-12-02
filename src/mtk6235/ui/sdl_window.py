@@ -62,11 +62,13 @@ def run_sdl_loop(
     scale: int = 2,
     on_step: Callable[[], None] | None = None,
     throttle: bool = True,
+    window_title: str | None = None,
 ) -> int:
     """Run Unicorn slices in an interactive 240x320 scaled Pygame/SDL2 window."""
     scale = max(1, scale)
     win_w = LCD_WIDTH * scale
     win_h = LCD_HEIGHT * scale
+    title = window_title or "BBK i518B (MT6235B) Emulator"
 
     try:
         pygame.mixer.pre_init(44100, -16, 2, 512)
@@ -74,7 +76,7 @@ def run_sdl_loop(
         pass
     pygame.init()
     screen = pygame.display.set_mode((win_w, win_h))
-    pygame.display.set_caption("BBK i518B (MT6235B) Emulator")
+    pygame.display.set_caption(title)
     screen.fill((0, 0, 0))
     pygame.display.flip()
     clock = pygame.time.Clock()
@@ -92,6 +94,7 @@ def run_sdl_loop(
     last_stat_wall = time.monotonic()
     last_stat_ticks = machine.tdma_ticks
     last_stat_frames = machine.lcd.frame_count
+    slice_size = max(1, int(getattr(getattr(getattr(machine, "config", None), "runtime", None), "slice_size", 250_000)))
 
     try:
         while running:
@@ -119,7 +122,7 @@ def run_sdl_loop(
             deadline = frame_start + 0.014
             if not throttle or not machine._rtos_started:
                 while running and time.monotonic() < deadline:
-                    ok, _ = machine.step_slice(250_000)
+                    ok, _ = machine.step_slice(slice_size)
                     if on_step is not None:
                         on_step()
                     if not ok:
@@ -141,7 +144,7 @@ def run_sdl_loop(
                     and time.monotonic() < deadline
                 ):
                     had_key_event = False
-                    ok, _ = machine.step_slice(250_000)
+                    ok, _ = machine.step_slice(slice_size)
                     if on_step is not None:
                         on_step()
                     if not ok:
@@ -163,20 +166,23 @@ def run_sdl_loop(
             if dt >= 1.0:
                 speed = ((machine.tdma_ticks - last_stat_ticks) * TDMA_TICK_SECONDS) / dt
                 fps = (machine.lcd.frame_count - last_stat_frames) / dt
-                pygame.display.set_caption(f"BBK i518B (MT6235B) | {speed:.2f}x | {fps:.0f} FPS")
+                pygame.display.set_caption(f"{title} | {speed:.2f}x | {fps:.0f} FPS")
                 last_stat_wall = now
                 last_stat_ticks = machine.tdma_ticks
                 last_stat_frames = machine.lcd.frame_count
 
             clock.tick(60)
     finally:
-        if getattr(machine, "network", None) is not None:
-            machine.network.shutdown()
-        machine.camera.shutdown()
-        machine.audio.shutdown()
-        machine.disk.flush()
-        if machine.sd_disk is not None:
-            machine.sd_disk.close()
+        if hasattr(machine, "close"):
+            machine.close()
+        else:
+            if getattr(machine, "network", None) is not None:
+                machine.network.shutdown()
+            machine.camera.shutdown()
+            machine.audio.shutdown()
+            machine.disk.flush()
+            if machine.sd_disk is not None:
+                machine.sd_disk.close()
         pygame.quit()
 
     return exit_code

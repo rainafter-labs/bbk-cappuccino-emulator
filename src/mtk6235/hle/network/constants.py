@@ -1,0 +1,60 @@
+from __future__ import annotations
+
+# Nucleus module / SAP / ILM constants verified from firmware disassembly
+MOD_L4C = 10
+MOD_ABM = 75
+MOD_SOC = 78
+
+ABM_L4C_SAP = 81
+SOC_APP_SAP = 90
+
+MSG_ID_L4C_PS_ABM_SETUP_RSP = 0x1815
+MSG_ID_L4C_PS_ABM_DISC_RSP = 0x1816
+MSG_ID_APP_SOC_NOTIFY_IND = 0x1882
+MSG_ID_APP_SOC_GET_HOST_BY_NAME_IND = 0x1883
+
+# SOC API return codes (mtk soc_consts.h / firmware disassembly)
+SOC_SUCCESS = 0
+SOC_ERROR = -1
+SOC_WOULDBLOCK = -2
+SOC_LIMIT_RESOURCE = -3
+SOC_INVALID_SOCKET = -4
+SOC_INVALID_ACCOUNT = -5
+SOC_NAMETOOLONG = -6
+SOC_ALREADY = -7
+SOC_INVAL = -10
+SOC_PIPE = -11
+SOC_NOTCONN = -12
+SOC_CONNRESET = -15
+
+# SOC event bitmask
+SOC_READ = 0x01
+SOC_WRITE = 0x02
+SOC_ACCEPT = 0x04
+SOC_CONNECT = 0x08
+SOC_CLOSE = 0x10
+
+# SOC socket types
+SOC_SOCK_STREAM = 0
+SOC_SOCK_DGRAM = 1
+SOC_SOCK_SMS = 2
+SOC_SOCK_RAW = 3
+
+# SOC socket options
+SOC_OOBINLINE = 0x01
+SOC_LINGER = 0x02
+SOC_NBIO = 0x04
+SOC_ASYNC = 0x08
+SOC_NODELAY = 0x10
+SOC_KEEPALIVE = 0x20
+SOC_RCVBUF = 0x40
+SOC_SENDBUF = 0x80
+SOC_NREAD = 0x0200
+SOC_NREAD_ALT = 0x0100
+SOC_ERROR_OPT = 0x1000
+
+_VIRTUAL_LOCAL_IP = bytes((10, 0, 2, 15))
+_VIRTUAL_DNS_PRI = bytes((8, 8, 8, 8))
+_VIRTUAL_DNS_SEC = bytes((8, 8, 4, 4))
+_CMWAP_GATEWAYS = {("10.0.0.172", 80), ("10.0.0.200", 80)}
+_DEAD_RELAY_HOSTS = {"mttbro.3g.qq.com", "mtt.3g.qq.com"}

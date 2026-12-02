@@ -1,6 +1,6 @@
 [project]
-name = "qemu"
-version = "0.1.0"
+name = "mtk6235-emu"
+version = "0.2.0"
 description = "Unicorn ARM926 emulator for BBK i518B (MT6235B / MAUI)"
 authors = [
     { name = "IceTeacher", email = "Ice.Teacher@Outlook.com" }
@@ -9,15 +9,22 @@ requires-python = ">=3.13"
 dependencies = [
     "pillow>=13.0.0",
     "pygame-ce>=2.5.8",
-    "pytest>=9.2.0",
     "unicorn>=2.1.4",
 ]
 
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
 [tool.pytest.ini_options]
-pythonpath = ["."]
+pythonpath = ["src", "."]
 
 [project.scripts]
-qemu = "qemu:main"
+mtk6235 = "mtk6235.cli:main"
+
+[tool.uv.build-backend]
+module-name = "mtk6235"
 
 [build-system]
 requires = ["uv_build>=0.13.10,<0.14.0"]

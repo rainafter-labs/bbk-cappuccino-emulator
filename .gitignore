@@ -2,7 +2,13 @@
 __pycache__/
 *.pyc
 .pytest_cache/
-firmware
+.code-review-graph/
+dist/
+*.egg-info/
+emulator.toml
+.env
+/data/
+/firmware
+out_frames*/
 *.img
-out_frames/
 *.png

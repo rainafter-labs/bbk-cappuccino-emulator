@@ -7,6 +7,7 @@ import struct
 import sys
 from pathlib import Path
 
+import pytest
 from PIL import Image
 
 from mtk6235.hle.camera import (
@@ -15,93 +16,106 @@ from mtk6235.hle.camera import (
     image_to_rgb565,
     rgb565_to_image,
 )
-from mtk6235.hle.storage_fdm5 import SECTOR_SIZE, VirtualNandDisk
+from mtk6235.hle.storage_fdm5 import SECTOR_SIZE, VirtualBlockDisk, VirtualNandDisk
 from mtk6235.machine import MT6235Machine
 from mtk6235.mmio.dsp_idma import ShareDspDevice
 from mtk6235.mmio.lcd import LCD_HEIGHT, LCD_WIDTH, LcdDevice
 from run import BootAnimSkipper
 
-FW_DIR = Path(__file__).resolve().parent.parent / "firmware"
-PROJECT_DIR = Path(__file__).resolve().parent.parent
+
+def _find_partition_jpegs(disk: VirtualNandDisk | VirtualBlockDisk, part_lba: int, drive_label: str) -> list[tuple[str, bytes]]:
+    bpb = disk.read_sectors(part_lba, 1)
+    if bpb is None or bpb[54:62] != b"FAT16   ":
+        return []
+    _bps, spc, rsv, nfats, root_ents, _, _, fat_secs = struct.unpack_from("<HBHBHHBH", bpb, 11)
+    fat_raw = disk.read_sectors(part_lba + rsv, fat_secs)
+    assert fat_raw is not None
+    fat16 = struct.unpack(f"<{len(fat_raw) // 2}H", fat_raw)
+    root_lba = part_lba + rsv + nfats * fat_secs
+    root_secs = (root_ents * 32 + SECTOR_SIZE - 1) // SECTOR_SIZE
+    data_lba = root_lba + root_secs
+
+    def read_chain(cluster: int, size: int | None = None) -> bytes:
+        buf = bytearray()
+        cur = cluster
+        while 2 <= cur < 0xFFF8:
+            sec = disk.read_sectors(data_lba + (cur - 2) * spc, spc)
+            if sec is None:
+                break
+            buf.extend(sec)
+            cur = fat16[cur]
+        return bytes(buf[:size] if size is not None else buf)
+
+    def parse_dir(raw: bytes) -> list[tuple[str, int, int, int]]:
+        entries: list[tuple[str, int, int, int]] = []
+        lfn: list[tuple[int, bytes]] = []
+        for off in range(0, len(raw), 32):
+            ent = raw[off : off + 32]
+            if len(ent) < 32 or ent[0] == 0:
+                break
+            if ent[0] == 0xE5:
+                lfn.clear()
+                continue
+            attr = ent[11]
+            if attr == 0x0F:
+                lfn.append((ent[0] & 0x1F, ent[1:11] + ent[14:26] + ent[28:32]))
+                continue
+            if attr & 0x08:
+                lfn.clear()
+                continue
+            stem = ent[0:8].decode("ascii", "ignore").rstrip()
+            ext = ent[8:11].decode("ascii", "ignore").rstrip()
+            sfn = f"{stem}.{ext}" if ext else stem
+            cl, sz = struct.unpack_from("<HI", ent, 26)
+            if lfn:
+                u16 = b"".join(p for _, p in sorted(lfn)).split(b"\x00\x00", 1)[0]
+                if len(u16) % 2:
+                    u16 += b"\x00"
+                name = u16.decode("utf-16le", "ignore")
+                lfn.clear()
+            else:
+                name = sfn
+            if name not in (".", ".."):
+                entries.append((name, attr, cl, sz))
+        return entries
+
+    found: list[tuple[str, bytes]] = []
+
+    def walk(raw: bytes, cur: str) -> None:
+        for name, attr, cl, sz in parse_dir(raw):
+            path = f"{cur}/{name}"
+            if attr & 0x10:
+                if cl >= 2:
+                    walk(read_chain(cl), path)
+            elif name.lower().endswith((".jpg", ".jpeg")) and cl >= 2:
+                found.append((path, read_chain(cl, sz)))
+
+    root_raw = disk.read_sectors(root_lba, root_secs)
+    assert root_raw is not None
+    walk(root_raw, drive_label)
+    return found
 
 
-def _find_nand_jpegs(img_path: Path) -> list[tuple[str, bytes]]:
-    disk = VirtualNandDisk(img_path)
-    try:
+def _find_captured_jpegs(nand_img: Path, sd_img: Path | None = None) -> list[tuple[str, bytes]]:
+    found: list[tuple[str, bytes]] = []
+    with VirtualNandDisk(nand_img) as disk:
         mbr = disk.read_sectors(0, 1)
         assert mbr is not None
-        part_lba = struct.unpack_from("<I", mbr, 0x1BE + 8)[0]
-        bpb = disk.read_sectors(part_lba, 1)
-        assert bpb is not None and bpb[54:62] == b"FAT16   "
-        _bps, spc, rsv, nfats, root_ents, _, _, fat_secs = struct.unpack_from("<HBHBHHBH", bpb, 11)
-        fat_raw = disk.read_sectors(part_lba + rsv, fat_secs)
-        assert fat_raw is not None
-        fat16 = struct.unpack(f"<{len(fat_raw) // 2}H", fat_raw)
-        root_lba = part_lba + rsv + nfats * fat_secs
-        root_secs = (root_ents * 32 + SECTOR_SIZE - 1) // SECTOR_SIZE
-        data_lba = root_lba + root_secs
+        part1_lba = struct.unpack_from("<I", mbr, 0x1BE + 8)[0]
+        part2_lba = struct.unpack_from("<I", mbr, 0x1CE + 8)[0]
+        if part1_lba:
+            found.extend(_find_partition_jpegs(disk, part1_lba, "C:"))
+        if part2_lba:
+            found.extend(_find_partition_jpegs(disk, part2_lba, "D:"))
 
-        def read_chain(cluster: int, size: int | None = None) -> bytes:
-            buf = bytearray()
-            cur = cluster
-            while 2 <= cur < 0xFFF8:
-                sec = disk.read_sectors(data_lba + (cur - 2) * spc, spc)
-                if sec is None:
-                    break
-                buf.extend(sec)
-                cur = fat16[cur]
-            return bytes(buf[:size] if size is not None else buf)
-
-        def parse_dir(raw: bytes) -> list[tuple[str, int, int, int]]:
-            entries: list[tuple[str, int, int, int]] = []
-            lfn: list[tuple[int, bytes]] = []
-            for off in range(0, len(raw), 32):
-                ent = raw[off : off + 32]
-                if len(ent) < 32 or ent[0] == 0:
-                    break
-                if ent[0] == 0xE5:
-                    lfn.clear()
-                    continue
-                attr = ent[11]
-                if attr == 0x0F:
-                    lfn.append((ent[0] & 0x1F, ent[1:11] + ent[14:26] + ent[28:32]))
-                    continue
-                if attr & 0x08:
-                    lfn.clear()
-                    continue
-                stem = ent[0:8].decode("ascii", "ignore").rstrip()
-                ext = ent[8:11].decode("ascii", "ignore").rstrip()
-                sfn = f"{stem}.{ext}" if ext else stem
-                cl, sz = struct.unpack_from("<HI", ent, 26)
-                if lfn:
-                    u16 = b"".join(p for _, p in sorted(lfn)).split(b"\x00\x00", 1)[0]
-                    if len(u16) % 2:
-                        u16 += b"\x00"
-                    name = u16.decode("utf-16le", "ignore")
-                    lfn.clear()
-                else:
-                    name = sfn
-                if name not in (".", ".."):
-                    entries.append((name, attr, cl, sz))
-            return entries
-
-        found: list[tuple[str, bytes]] = []
-
-        def walk(raw: bytes, cur: str) -> None:
-            for name, attr, cl, sz in parse_dir(raw):
-                path = f"{cur}/{name}"
-                if attr & 0x10:
-                    if cl >= 2:
-                        walk(read_chain(cl), path)
-                elif name.lower().endswith((".jpg", ".jpeg")) and cl >= 2:
-                    found.append((path, read_chain(cl, sz)))
-
-        root_raw = disk.read_sectors(root_lba, root_secs)
-        assert root_raw is not None
-        walk(root_raw, "D:")
-        return found
-    finally:
-        disk.flush()
+    if sd_img is not None and sd_img.exists():
+        with VirtualBlockDisk(sd_img) as sd:
+            mbr = sd.read_sectors(0, 1)
+            assert mbr is not None
+            sd_lba = struct.unpack_from("<I", mbr, 0x1BE + 8)[0]
+            if sd_lba:
+                found.extend(_find_partition_jpegs(sd, sd_lba, "E:"))
+    return found
 
 
 def test_host_camera_source_synthetic_and_size() -> None:
@@ -132,11 +146,20 @@ def test_rgb565_roundtrip_and_encode_jpeg() -> None:
     opened = Image.open(io.BytesIO(jpg))
     assert opened.format == "JPEG" and opened.size == (64, 48)
 
-    # Ensure max_size cap triggers lower quality / bounding cleanly
+    # Ensure max_size cap lowers quality/dimensions while keeping a valid decodable JPEG
     noisy = Image.effect_noise((320, 240), 60.0).convert("RGB")
     capped = encode_jpeg(noisy, quality=95, max_size=6000)
     assert capped.startswith(b"\xff\xd8")
+    assert capped.endswith(b"\xff\xd9")
     assert len(capped) <= 6000
+    with Image.open(io.BytesIO(capped)) as im_capped:
+        im_capped.load()
+        assert im_capped.format == "JPEG"
+        assert im_capped.width >= 16 and im_capped.height >= 16
+
+    # Impossibly tiny max_size must fail explicitly instead of silently truncating bytes
+    with pytest.raises(ValueError, match="Cannot encode valid baseline JPEG"):
+        encode_jpeg(noisy, quality=85, max_size=64)
 
 
 def test_lcd_layer_rotate3_and_refresh_display() -> None:
@@ -202,9 +225,10 @@ def test_dsp_wav_sherif_handshakes() -> None:
     assert dsp.read(0x01000256, 2) == 0x0000
 
 
-def test_cli_camera_flags(monkeypatch) -> None:
+def test_cli_camera_flags(monkeypatch, firmware_dir: Path) -> None:
     import run as run_mod
 
+    monkeypatch.setenv("MTK6235_CONFIG", "")
     captured: dict[str, object] = {}
 
     class _DummyAudio:
@@ -242,7 +266,7 @@ def test_cli_camera_flags(monkeypatch) -> None:
 
     monkeypatch.setattr(run_mod, "MT6235Machine", _FakeMachine)
 
-    monkeypatch.setattr(sys, "argv", ["run.py", "--firmware", str(FW_DIR), "--headless", "--max-steps", "10"])
+    monkeypatch.setattr(sys, "argv", ["run.py", "--firmware", str(firmware_dir), "--headless", "--max-steps", "10"])
     assert run_mod.main() == 0
     assert captured["kwargs"]["enable_camera"] is True
     assert captured["kwargs"]["camera_device"] == "synthetic"
@@ -251,7 +275,7 @@ def test_cli_camera_flags(monkeypatch) -> None:
     monkeypatch.setattr(
         sys,
         "argv",
-        ["run.py", "--firmware", str(FW_DIR), "--headless", "--max-steps", "10", "--camera", "/dev/null"],
+        ["run.py", "--firmware", str(firmware_dir), "--headless", "--max-steps", "10", "--camera", "/dev/null"],
     )
     assert run_mod.main() == 0
     assert captured["kwargs"]["enable_camera"] is True
@@ -261,44 +285,45 @@ def test_cli_camera_flags(monkeypatch) -> None:
     monkeypatch.setattr(
         sys,
         "argv",
-        ["run.py", "--firmware", str(FW_DIR), "--headless", "--max-steps", "10", "--no-camera"],
+        ["run.py", "--firmware", str(firmware_dir), "--headless", "--max-steps", "10", "--no-camera"],
     )
     assert run_mod.main() == 0
     assert captured["kwargs"]["enable_camera"] is False
     assert captured["kwargs"]["camera_device"] is None
 
 
-def test_camera_preview_and_capture_saves_valid_jpeg(tmp_path: Path) -> None:
+def test_camera_preview_and_capture_saves_valid_jpeg(
+    tmp_path: Path, firmware_dir: Path, base_nand_image: Path, base_sd_image: Path
+) -> None:
     nand_img = tmp_path / "cam_nand.img"
     sd_img = tmp_path / "cam_sd.img"
-    shutil.copy2(PROJECT_DIR / "nand_fat.img", nand_img)
-    shutil.copy2(PROJECT_DIR / "sd_card.img", sd_img)
+    shutil.copy2(base_nand_image, nand_img)
+    shutil.copy2(base_sd_image, sd_img)
 
-    m = MT6235Machine(
-        FW_DIR,
+    with MT6235Machine(
+        firmware_dir,
         disk_path=nand_img,
         sd_path=sd_img,
         enable_sd=True,
         enable_camera=True,
         camera_device="synthetic",
         enable_virtual_sim=True,
-    )
-    skipper = BootAnimSkipper(m)
+    ) as m:
+        skipper = BootAnimSkipper(m)
 
-    def wait_ticks(ticks: int) -> None:
-        target = m.tdma_ticks + ticks
-        while m.tdma_ticks < target and m.diag.fatal_error is None:
-            ok, _ = m.step_slice(250_000)
-            skipper.step()
-            assert ok, m.diag.fatal_error
+        def wait_ticks(ticks: int) -> None:
+            target = m.tdma_ticks + ticks
+            while m.tdma_ticks < target and m.diag.fatal_error is None:
+                ok, _ = m.step_slice(250_000)
+                skipper.step()
+                assert ok, m.diag.fatal_error
 
-    def tap(key: str, post_ticks: int = 160) -> None:
-        assert m.keypad.press(key)
-        wait_ticks(25)
-        assert m.keypad.release(key)
-        wait_ticks(post_ticks)
+        def tap(key: str, post_ticks: int = 160) -> None:
+            assert m.keypad.press(key)
+            wait_ticks(25)
+            assert m.keypad.release(key)
+            wait_ticks(post_ticks)
 
-    try:
         while "EntryIdleScreen" not in m.milestones_hit and m.total_steps < 120_000_000:
             ok, _ = m.step_slice(250_000)
             skipper.step()
@@ -325,20 +350,18 @@ def test_camera_preview_and_capture_saves_valid_jpeg(tmp_path: Path) -> None:
         assert m.diag.fatal_error is None
         assert m.camera.capture_count >= 1
         assert m.camera.jpeg_encode_count >= 1
-    finally:
-        m.camera.shutdown()
-        m.audio.shutdown()
-        m.disk.flush()
-        if m.sd_disk is not None:
-            m.sd_disk.close()
 
-    jpgs = _find_nand_jpegs(nand_img)
-    assert any(path.startswith("D:/照片/") for path, _ in jpgs), f"Expected captured photo, got {[p for p, _ in jpgs]}"
-    cap_path, cap_bytes = next((p, b) for p, b in jpgs if p.startswith("D:/照片/"))
+    jpgs = _find_captured_jpegs(nand_img, sd_img)
+    assert any(path.startswith(("C:/照片/", "D:/照片/", "E:/照片/")) for path, _ in jpgs), (
+        f"Expected captured photo, got {[p for p, _ in jpgs]}"
+    )
+    cap_path, cap_bytes = next((p, b) for p, b in jpgs if p.startswith(("C:/照片/", "D:/照片/", "E:/照片/")))
     assert cap_bytes.startswith(b"\xff\xd8")
-    im = Image.open(io.BytesIO(cap_bytes))
-    assert im.format == "JPEG"
-    assert im.size == (240, 320), f"Unexpected JPEG size for {cap_path}: {im.size}"
+    assert cap_bytes.endswith(b"\xff\xd9")
+    with Image.open(io.BytesIO(cap_bytes)) as im:
+        im.load()
+        assert im.format == "JPEG"
+        assert im.size == (240, 320), f"Unexpected JPEG size for {cap_path}: {im.size}"
 
 
 def test_host_camera_source_stop_proc_teardown() -> None:

@@ -1,29 +1,19 @@
 from __future__ import annotations
 
-import array
-from collections import OrderedDict
-from functools import lru_cache
 import hashlib
-import io
-import math
-from pathlib import Path
-import re
-import shutil
 import struct
-import subprocess
-import tempfile
-import threading
 import time
 from typing import Callable
 
-import pygame
 from unicorn import Uc
 from unicorn.arm_const import UC_ARM_REG_R0
 
-from ..symbols import SymbolTable
-from .hooks import HookManager
+from ...config.schema import AudioConfig
+from ...symbols import SymbolTable
+from ..hooks import HookManager
+from .backend import HostAudioBackend
+from .synth import synthesize_dual_tone, synthesize_tone_sequence
 
-SAMPLE_RATE = 44_100
 _CH_KEYTONE = 0
 _CH_TONE = 1
 _CH_VIDEO = 2
@@ -32,344 +22,14 @@ _CH_BGM = 4
 _CH_SFX0 = 5
 _CH_SFX1 = 6
 _CH_SND = 7
-_NUM_CHANNELS = 8
-
-_WAV_CACHE_MAX = 32
-_wav_cache: OrderedDict[tuple[bytes, int, int], bytes] = OrderedDict()
-_wav_cache_lock = threading.Lock()
 
 # L1SP_Tones entry size in ARM C (uint16 freq1, freq2, on_ms, off_ms; int8 next_tone; pad)
 _TONE_ENTRY_FMT = "<HHHHbB"
 _TONE_ENTRY_SIZE = 10
 
-_SOUNDFONT_CANDIDATES = (
-    "/usr/share/soundfonts/FluidR3_GM.sf2",
-    "/usr/share/soundfonts/FluidR3_GS.sf2",
-    "/usr/share/sounds/sf2/FluidR3_GM.sf2",
-    "/usr/share/sounds/sf2/default-GM.sf2",
-    "/usr/share/soundfonts/default.sf2",
-)
-
-_NOTE_SEMITONES = {"c": 0, "d": 2, "e": 4, "f": 5, "g": 7, "a": 9, "b": 11}
-_IMY_REPEAT_RE = re.compile(r"\(([^()]*)\)@(\d+)")
-
-
-def _append_dual_tone_samples(
-    buf: array.array,
-    freq1: int,
-    freq2: int,
-    duration_ms: int,
-    gain: float,
-    *,
-    silence: bool = False,
-) -> None:
-    n_samples = max(1, int(SAMPLE_RATE * duration_ms / 1000))
-    if silence or (freq1 <= 0 and freq2 <= 0) or gain <= 0.0:
-        buf.extend([0] * (n_samples * 2))
-        return
-
-    freqs = [f for f in (freq1, freq2) if 20 <= f <= 20_000]
-    if not freqs:
-        buf.extend([0] * (n_samples * 2))
-        return
-
-    amp = min(1.0, max(0.0, gain)) * 32767.0 / len(freqs)
-    ramp = min(n_samples // 4, int(SAMPLE_RATE * 0.003))
-    w1 = 2.0 * math.pi * freqs[0] / SAMPLE_RATE
-    w2 = (2.0 * math.pi * freqs[1] / SAMPLE_RATE) if len(freqs) > 1 else 0.0
-
-    for i in range(n_samples):
-        env = 1.0
-        if ramp > 0:
-            if i < ramp:
-                env = 0.5 * (1.0 - math.cos(math.pi * i / ramp))
-            elif i >= n_samples - ramp:
-                env = 0.5 * (1.0 - math.cos(math.pi * (n_samples - 1 - i) / ramp))
-        v = math.sin(w1 * i)
-        if w2:
-            v += math.sin(w2 * i)
-        sample = max(-32767, min(32767, int(v * amp * env)))
-        buf.append(sample)
-        buf.append(sample)
-
-
-@lru_cache(maxsize=128)
-def synthesize_dual_tone(freq1: int, freq2: int, duration_ms: int, gain: float = 0.35) -> bytes:
-    """Synthesize 44.1 kHz stereo 16-bit signed PCM for a single dual-frequency tone."""
-    clamped_ms = min(max(duration_ms if duration_ms > 0 else 180, 10), 5000)
-    buf = array.array("h")
-    _append_dual_tone_samples(buf, freq1, freq2, clamped_ms, gain)
-    return buf.tobytes()
-
-
-def synthesize_tone_sequence(entries: list[tuple[int, int, int, int]], gain: float = 0.35) -> bytes:
-    """Synthesize 44.1 kHz stereo 16-bit signed PCM from [(freq1, freq2, on_ms, off_ms), ...]."""
-    buf = array.array("h")
-    total_ms = 0
-    for freq1, freq2, on_ms, off_ms in entries[:16]:
-        if total_ms >= 2500:
-            break
-        if on_ms > 0:
-            dur = min(on_ms, 2500 - total_ms)
-            _append_dual_tone_samples(buf, freq1, freq2, dur, gain)
-            total_ms += dur
-        if off_ms > 0 and total_ms < 2500:
-            gap = min(off_ms, 2500 - total_ms)
-            _append_dual_tone_samples(buf, 0, 0, gap, gain, silence=True)
-            total_ms += gap
-    return buf.tobytes()
-
-
-def _pcm_to_wav(pcm_bytes: bytes) -> bytes:
-    """Wrap raw 44.1 kHz stereo 16-bit PCM into a RIFF/WAVE header."""
-    data_size = len(pcm_bytes)
-    hdr = struct.pack(
-        "<4sI4s4sIHHIIHH4sI",
-        b"RIFF",
-        36 + data_size,
-        b"WAVE",
-        b"fmt ",
-        16,
-        1,  # PCM
-        2,  # stereo
-        SAMPLE_RATE,
-        SAMPLE_RATE * 4,
-        4,
-        16,
-        b"data",
-        data_size,
-    )
-    return hdr + pcm_bytes
-
-
-def _find_soundfont() -> str | None:
-    for candidate in _SOUNDFONT_CANDIDATES:
-        if Path(candidate).is_file():
-            return candidate
-    return None
-
-
-def _decode_midi_to_wav(raw_bytes: bytes) -> bytes | None:
-    """Render SMF MIDI (`MThd`) bytes to 44.1 kHz stereo WAV using FluidSynth."""
-    fluidsynth = shutil.which("fluidsynth")
-    soundfont = _find_soundfont()
-    if fluidsynth is None or soundfont is None:
-        return None
-    try:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            in_mid = Path(tmpdir) / "in.mid"
-            out_wav = Path(tmpdir) / "out.wav"
-            in_mid.write_bytes(raw_bytes)
-            res = subprocess.run(
-                [fluidsynth, "-ni", "-q", "-F", str(out_wav), "-r", str(SAMPLE_RATE), soundfont, str(in_mid)],
-                capture_output=True,
-                check=False,
-                timeout=15,
-            )
-            if res.returncode != 0 or not out_wav.is_file():
-                return None
-            wav = out_wav.read_bytes()
-    except Exception:
-        return None
-    if len(wav) <= 44 or wav[:4] != b"RIFF":
-        return None
-    return wav
-
-
-def _unfold_imelody_headers(text: str) -> dict[str, str]:
-    headers: dict[str, str] = {}
-    last_key: str | None = None
-    for line in text.splitlines():
-        if line.startswith((" ", "\t")) and last_key is not None:
-            headers[last_key] += line.strip()
-            continue
-        if ":" not in line:
-            continue
-        key, val = line.split(":", 1)
-        last_key = key.strip().upper()
-        headers[last_key] = val.strip()
-    return headers
-
-
-def _expand_imelody_repeats(melody: str) -> str:
-    expanded = melody
-    for _ in range(4):
-        new_str = _IMY_REPEAT_RE.sub(
-            lambda m: m.group(1) * (2 if int(m.group(2)) == 0 else min(int(m.group(2)), 4)),
-            expanded,
-        )
-        if new_str == expanded:
-            break
-        expanded = new_str
-    return expanded
-
-
-def synthesize_imelody_to_wav(raw_bytes: bytes, gain: float = 0.45) -> bytes | None:
-    """Parse iMelody (`BEGIN:IMELODY`) text and synthesize 44.1 kHz stereo WAV."""
-    try:
-        text = raw_bytes.decode("ascii", errors="ignore")
-    except Exception:
-        return None
-    headers = _unfold_imelody_headers(text)
-    melody = headers.get("MELODY", "")
-    if not melody:
-        return None
-    try:
-        beat = int(headers.get("BEAT", "120"))
-    except ValueError:
-        beat = 120
-    beat = min(max(beat, 25), 900)
-    quarter_ms = 60_000.0 / beat
-
-    melody = _expand_imelody_repeats(melody)
-    buf = array.array("h")
-    total_ms = 0
-    note_count = 0
-    i = 0
-    n = len(melody)
-
-    while i < n and total_ms < 10_000:
-        ch = melody[i]
-        if ch.isspace() or ch in "()@":
-            i += 1
-            continue
-
-        low = melody[i:].lower()
-        hw_match = False
-        for token in ("ledon", "ledoff", "vibeon", "vibeoff", "backon", "backoff"):
-            if low.startswith(token):
-                i += len(token)
-                hw_match = True
-                break
-        if hw_match:
-            continue
-
-        if ch in ("V", "v"):
-            i += 1
-            if i < n and melody[i] in "+-":
-                i += 1
-            else:
-                while i < n and melody[i].isdigit():
-                    i += 1
-            continue
-
-        octave = 4
-        if ch == "*" and i + 1 < n and melody[i + 1].isdigit():
-            octave = int(melody[i + 1])
-            i += 2
-            if i >= n:
-                break
-            ch = melody[i]
-
-        accidental = 0
-        if ch == "#":
-            accidental = 1
-            i += 1
-        elif ch == "&":
-            accidental = -1
-            i += 1
-        if i >= n:
-            break
-
-        note_ch = melody[i].lower()
-        if note_ch not in _NOTE_SEMITONES and note_ch != "r":
-            i += 1
-            continue
-        i += 1
-
-        dur_digit = 2
-        if i < n and "0" <= melody[i] <= "5":
-            dur_digit = int(melody[i])
-            i += 1
-
-        dur_ms = quarter_ms * (2.0 ** (2 - dur_digit))
-        if i < n and melody[i] in ".:;":
-            mod = melody[i]
-            i += 1
-            if mod == ".":
-                dur_ms *= 1.5
-            elif mod == ":":
-                dur_ms *= 1.75
-            elif mod == ";":
-                dur_ms *= 2.0 / 3.0
-
-        step_ms = min(max(int(round(dur_ms)), 10), 10_000 - total_ms)
-        if note_ch == "r":
-            _append_dual_tone_samples(buf, 0, 0, step_ms, gain, silence=True)
-        else:
-            midi_note = 12 * (octave + 1) + _NOTE_SEMITONES[note_ch] + accidental
-            freq = int(round(440.0 * (2.0 ** ((midi_note - 69) / 12.0))))
-            _append_dual_tone_samples(buf, freq, 0, step_ms, gain)
-            note_count += 1
-        total_ms += step_ms
-
-    if note_count == 0 or not buf:
-        return None
-    return _pcm_to_wav(buf.tobytes())
-
-
-def _decode_ffmpeg_to_wav(raw_bytes: bytes, *, start_ms: int = 0, end_ms: int = 0) -> bytes | None:
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg is None:
-        return None
-    # Seekable temp file ensures MP4/M4A/3GP containers with trailing moov atoms decode cleanly.
-    try:
-        with tempfile.NamedTemporaryFile(suffix=".media") as tmp:
-            tmp.write(raw_bytes)
-            tmp.flush()
-            cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", tmp.name]
-            if start_ms > 0:
-                cmd.extend(["-ss", f"{start_ms / 1000.0:.3f}"])
-            if end_ms > start_ms:
-                cmd.extend(["-t", f"{(end_ms - start_ms) / 1000.0:.3f}"])
-            cmd.extend(["-vn", "-f", "wav", "-ar", str(SAMPLE_RATE), "-ac", "2", "pipe:1"])
-            res = subprocess.run(cmd, capture_output=True, check=False, timeout=15)
-    except Exception:
-        return None
-    if res.returncode != 0 or len(res.stdout) <= 44 or res.stdout.endswith(b"data\x00\x00\x00\x00"):
-        return None
-    return res.stdout
-
-
-def decode_media_to_wav(
-    raw_bytes: bytes,
-    *,
-    start_ms: int = 0,
-    end_ms: int = 0,
-) -> bytes | None:
-    """Decode audio bytes (WAV, SMF MIDI, iMelody, MP3, M4A, MP4, AMR, AAC) to 44.1 kHz WAV."""
-    if not raw_bytes:
-        return None
-
-    key = (hashlib.sha256(raw_bytes).digest(), start_ms, end_ms)
-    with _wav_cache_lock:
-        cached = _wav_cache.get(key)
-        if cached is not None:
-            _wav_cache.move_to_end(key)
-            return cached
-
-    wav: bytes | None
-    if start_ms == 0 and end_ms == 0 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WAVE":
-        wav = raw_bytes
-    elif raw_bytes[:4] == b"MThd":
-        wav = _decode_midi_to_wav(raw_bytes)
-    elif b"BEGIN:IMELODY" in raw_bytes[:64].upper():
-        wav = synthesize_imelody_to_wav(raw_bytes)
-    else:
-        wav = _decode_ffmpeg_to_wav(raw_bytes, start_ms=start_ms, end_ms=end_ms)
-
-    if wav is not None:
-        with _wav_cache_lock:
-            _wav_cache[key] = wav
-            _wav_cache.move_to_end(key)
-            while len(_wav_cache) > _WAV_CACHE_MAX:
-                _wav_cache.popitem(last=False)
-    return wav
-
 
 def _play_style_loops(play_style: int) -> int:
     """Convert MTK DEVICE_AUDIO_PLAY_STYLE to pygame loops (-1 = infinite, 0 = once)."""
-    # Disassembly of aud_melody_play_style_convert (0x1aac3c): 0=CRESCENDO, 1=INFINITE repeat; 2=ONCE.
     return -1 if play_style in (0, 1) else 0
 
 
@@ -382,122 +42,6 @@ def _repeats_to_loops(repeats: int) -> int:
     return repeats - 1
 
 
-class HostAudioBackend:
-    """Thread-safe lazy Pygame mixer backend with dedicated tone/video/media/game channels."""
-
-    def __init__(self, *, enabled: bool = False) -> None:
-        self.enabled = enabled
-        self._lock = threading.Lock()
-        self._mixer_ready = False
-        self._mixer_failed = False
-        self._channels: dict[int, pygame.mixer.Channel] = {}
-        self._channel_gen: dict[int, int] = {idx: 0 for idx in range(_NUM_CHANNELS)}
-
-    def _ensure_mixer(self) -> bool:
-        if not self.enabled or self._mixer_failed:
-            return False
-        if self._mixer_ready:
-            return True
-        try:
-            if pygame.mixer.get_init() is None:
-                pygame.mixer.init(frequency=SAMPLE_RATE, size=-16, channels=2, buffer=512)
-            pygame.mixer.set_num_channels(_NUM_CHANNELS)
-            for idx in range(_NUM_CHANNELS):
-                self._channels[idx] = pygame.mixer.Channel(idx)
-            self._mixer_ready = True
-            return True
-        except Exception:
-            self._mixer_failed = True
-            return False
-
-    def play_pcm(self, channel_idx: int, pcm_bytes: bytes, *, volume: float = 0.5, loops: int = 0) -> None:
-        if not pcm_bytes:
-            return
-        wav = _pcm_to_wav(pcm_bytes)
-        with self._lock:
-            if not self._ensure_mixer():
-                return
-            self._channel_gen[channel_idx] = self._channel_gen.get(channel_idx, 0) + 1
-            ch = self._channels[channel_idx]
-            snd = pygame.mixer.Sound(file=io.BytesIO(wav))
-            snd.set_volume(max(0.0, min(1.0, volume)))
-            ch.play(snd, loops=loops)
-
-    def play_media_bytes_async(
-        self,
-        channel_idx: int,
-        raw_bytes: bytes,
-        *,
-        volume: float = 0.8,
-        start_ms: int = 0,
-        end_ms: int = 0,
-        loops: int = 0,
-        loop: bool | None = None,
-    ) -> None:
-        effective_loops = (-1 if loop else 0) if loop is not None else loops
-        with self._lock:
-            if not self._ensure_mixer():
-                return
-            gen = self._channel_gen.get(channel_idx, 0) + 1
-            self._channel_gen[channel_idx] = gen
-
-        def _worker() -> None:
-            wav = decode_media_to_wav(raw_bytes, start_ms=start_ms, end_ms=end_ms)
-            if wav is None:
-                return
-            with self._lock:
-                if not self._mixer_ready or self._channel_gen.get(channel_idx) != gen:
-                    return
-                ch = self._channels.get(channel_idx)
-                if ch is None:
-                    return
-                snd = pygame.mixer.Sound(file=io.BytesIO(wav))
-                snd.set_volume(max(0.0, min(1.0, volume)))
-                ch.play(snd, loops=effective_loops)
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def pause_channel(self, channel_idx: int) -> None:
-        with self._lock:
-            ch = self._channels.get(channel_idx)
-            if ch is not None and self._mixer_ready:
-                try:
-                    ch.pause()
-                except Exception:
-                    pass
-
-    def unpause_channel(self, channel_idx: int) -> None:
-        with self._lock:
-            ch = self._channels.get(channel_idx)
-            if ch is not None and self._mixer_ready:
-                try:
-                    ch.unpause()
-                except Exception:
-                    pass
-
-    def stop_channel(self, channel_idx: int) -> None:
-        with self._lock:
-            self._channel_gen[channel_idx] = self._channel_gen.get(channel_idx, 0) + 1
-            ch = self._channels.get(channel_idx)
-            if ch is not None and self._mixer_ready:
-                try:
-                    ch.stop()
-                except Exception:
-                    pass
-
-    def shutdown(self) -> None:
-        with self._lock:
-            for idx in list(self._channel_gen):
-                self._channel_gen[idx] += 1
-            if self._mixer_ready:
-                try:
-                    pygame.mixer.stop()
-                except Exception:
-                    pass
-                self._channels.clear()
-                self._mixer_ready = False
-
-
 class AudioController:
     """Coordinates MTK L1Audio tone synthesis and MAUI MDI/MED media, MMA, and video audio."""
 
@@ -506,12 +50,20 @@ class AudioController:
         read_guest_file: Callable[[str], bytes | None] | None,
         *,
         enable_audio: bool = False,
+        config: AudioConfig | None = None,
     ) -> None:
+        cfg = config or AudioConfig()
         self._read_guest_file = read_guest_file
-        self.backend = HostAudioBackend(enabled=enable_audio)
-        self.keytone_volume = 0.45
-        self.tone_volume = 0.55
-        self.media_volume = 0.85
+        self.backend = HostAudioBackend(
+            enabled=enable_audio,
+            sample_rate=cfg.sample_rate,
+            soundfont_path=cfg.soundfont_path,
+            ffmpeg_bin=cfg.ffmpeg_bin,
+            fluidsynth_bin=cfg.fluidsynth_bin,
+        )
+        self.keytone_volume = cfg.keytone_volume
+        self.tone_volume = cfg.tone_volume
+        self.media_volume = cfg.media_volume
         self.pending_video_path: str | None = None
         self.events: list[str] = []
         self._last_media_sig: tuple[bytes, int, int] | None = None
@@ -542,7 +94,9 @@ class AudioController:
     def play_keytone(self, freq1: int, freq2: int, duration_ms: int) -> None:
         self.events.append(f"KT_Play({freq1},{freq2},{duration_ms})")
         if self.backend.enabled:
-            pcm = synthesize_dual_tone(freq1, freq2, duration_ms or 120, gain=0.4)
+            pcm = synthesize_dual_tone(
+                freq1, freq2, duration_ms or 120, gain=0.4, sample_rate=self.backend.sample_rate
+            )
             self.backend.play_pcm(_CH_KEYTONE, pcm, volume=self.keytone_volume)
 
     def stop_keytone(self) -> None:
@@ -552,7 +106,7 @@ class AudioController:
     def play_tone_sequence(self, entries: list[tuple[int, int, int, int]]) -> None:
         self.events.append(f"TONE_Play({len(entries)})")
         if self.backend.enabled and entries:
-            pcm = synthesize_tone_sequence(entries, gain=0.45)
+            pcm = synthesize_tone_sequence(entries, gain=0.45, sample_rate=self.backend.sample_rate)
             self.backend.play_pcm(_CH_TONE, pcm, volume=self.tone_volume)
 
     def stop_tone(self) -> None:
@@ -712,7 +266,6 @@ def _read_guest_wstr(uc: Uc, ptr: int, max_chars: int = 260) -> str:
         raw = bytes(uc.mem_read(ptr, max_chars * 2))
     except Exception:
         return ""
-    # Ensure NUL sits on an even 2-byte UTF-16 boundary
     pos = 0
     while pos + 1 < len(raw):
         if raw[pos] == 0 and raw[pos + 1] == 0:
@@ -762,9 +315,10 @@ def install_audio_hooks(
     read_guest_file: Callable[[str], bytes | None] | None,
     *,
     enable_audio: bool = False,
+    config: AudioConfig | None = None,
 ) -> AudioController:
     """Install HLE KeyTone/Tone traps and passthrough media/MMA/video audio observers."""
-    ctrl = AudioController(read_guest_file, enable_audio=enable_audio)
+    ctrl = AudioController(read_guest_file, enable_audio=enable_audio, config=config)
 
     def _reg_hle(name: str, cb) -> None:
         sym = syms.get_symbol(name)
@@ -781,7 +335,6 @@ def install_audio_hooks(
         if sym is not None and not hooks.is_handled(sym.addr):
             hooks.register(name, sym.addr, cb, thumb=(sym.kind == "T"), passthrough=True)
 
-    # Replace KT_*/TONE_* DSP spin-waits so KT_StopAndWait/TONE_StopAndWait never assert.
     _reg_hle("KT_Play", lambda uc, _a: ctrl.play_keytone(*hooks.read_args4(uc)[:3]))
     _reg_hle("KT_Stop", lambda _uc, _a: ctrl.stop_keytone())
     _reg_hle("KT_StopAndWait", lambda _uc, _a: ctrl.stop_keytone())
@@ -809,7 +362,6 @@ def install_audio_hooks(
 
     _reg_hle("TONE_SetOutputVolume", _tone_set_vol)
 
-    # Passthrough BKPT observers for video audio
     def _on_video_open(uc: Uc, _a: int) -> None:
         ptr, *_ = hooks.read_args4(uc)
         path = _read_guest_wstr(uc, ptr)
@@ -823,7 +375,6 @@ def install_audio_hooks(
     _reg_pass("mdi_video_ply_close_file", lambda _uc, _a: ctrl.stop_video_audio())
     _reg_pass("mdi_video_ply_close_clip_file", lambda _uc, _a: ctrl.stop_video_audio())
 
-    # Single-funnel file playback (covers play_file, play_file_with_vol_path, alarm, select_file_ring)
     def _on_audio_play_portion(uc: Uc, _a: int) -> None:
         ptr, start_off, end_off, play_style = hooks.read_args4(uc)
         path = _read_guest_wstr(uc, ptr)
@@ -837,7 +388,6 @@ def install_audio_hooks(
 
     _reg_pass("mdi_audio_play_file_portion_with_vol_path", _on_audio_play_portion)
 
-    # MED-level stream/ID/ringtone/melody dispatchers (covers mdi_audio_play_id* and play_string*)
     def _on_med_play_stream(uc: Uc, _a: int) -> None:
         ptr, length, play_style, _ = hooks.read_args4(uc)
         data = _read_guest_buf(uc, ptr, length)
@@ -856,7 +406,6 @@ def install_audio_hooks(
     _reg_pass("mdi_audio_pause", lambda _uc, _a: ctrl.pause_media())
     _reg_pass("mdi_audio_resume", lambda _uc, _a: ctrl.resume_media())
 
-    # MMA multi-channel game/Java audio
     def _on_mma_open_string(uc: Uc, _a: int) -> None:
         ptr, length, _mdi_type, repeats = hooks.read_args4(uc)
         data = _read_guest_buf(uc, ptr, length)
@@ -884,7 +433,6 @@ def install_audio_hooks(
     _reg_pass("mdi_audio_mma_close", lambda uc, _a: ctrl.close_mma(hooks.read_args4(uc)[0]))
     _reg_pass("mdi_audio_mma_close_all", lambda _uc, _a: ctrl.close_all_mma())
 
-    # Background SND audio
     def _on_snd_play_string(uc: Uc, _a: int) -> None:
         ptr, length, repeats, _ = hooks.read_args4(uc)
         data = _read_guest_buf(uc, ptr, length)

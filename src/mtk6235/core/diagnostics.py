@@ -17,8 +17,8 @@ from unicorn.arm_const import (
     UC_ARM_REG_SP,
 )
 
-from .hle.hooks import HookManager
-from .symbols import SymbolTable
+from ..firmware.symbols import SymbolTable
+from ..hle.hooks import HookManager
 
 
 def read_cstr(uc: Uc, addr: int, max_len: int = 256) -> str:

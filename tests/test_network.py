@@ -14,6 +14,7 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
 from PIL import Image
 from unicorn import UC_ARCH_ARM, UC_MODE_ARM, Uc
 
@@ -44,6 +45,7 @@ from mtk6235.hle.network import (
     SOC_WRITE,
     HostNetworkBridge,
     HttpForwardingProxy,
+    ImageTooLargeError,
     _FeaturePhoneHtmlTranscoder,
     _transcode_html_if_needed,
     _transcode_image,
@@ -51,9 +53,6 @@ from mtk6235.hle.network import (
 from mtk6235.machine import MT6235Machine
 from mtk6235.symbols import Symbol, SymbolTable
 from run import BootAnimSkipper
-
-FW_DIR = Path(__file__).resolve().parent.parent / "firmware"
-PROJECT_DIR = Path(__file__).resolve().parent.parent
 
 
 class _FakeUc:
@@ -369,15 +368,14 @@ def test_host_network_bridge_tcp_udp_dns_sms_and_abm() -> None:
         udp_srv.close()
 
 
-def test_net_flag_auto_enables_virtual_sim_and_cli(tmp_path: Path, monkeypatch) -> None:
-    m = MT6235Machine(FW_DIR, disk_path=tmp_path / "net_vsim.img", enable_sd=False, enable_net=True)
-    try:
+def test_net_flag_auto_enables_virtual_sim_and_cli(
+    tmp_path: Path, monkeypatch, firmware_dir: Path
+) -> None:
+    monkeypatch.setenv("MTK6235_CONFIG", "")
+    with MT6235Machine(firmware_dir, disk_path=tmp_path / "net_vsim.img", enable_sd=False, enable_net=True) as m:
         assert m.network.enabled is True
         assert m.network.proxy is not None
         assert m.virtual_sim is not None  # --net auto-enables virtual SIM
-    finally:
-        m.network.shutdown()
-        m.disk.flush()
 
     import run as run_mod
 
@@ -411,14 +409,16 @@ def test_net_flag_auto_enables_virtual_sim_and_cli(tmp_path: Path, monkeypatch) 
             self.total_steps = 0
             self.irq_injected_count = 0
 
-        def run(self, max_steps: int = 0) -> None:
-            del max_steps
+        def run(self, max_steps: int = 0, slice_size: int = 250_000) -> None:
+            del max_steps, slice_size
 
         def status_summary(self) -> str:
             return "ok"
 
     monkeypatch.setattr(run_mod, "MT6235Machine", _FakeMachine)
-    monkeypatch.setattr(sys, "argv", ["run.py", "--firmware", str(FW_DIR), "--headless", "--max-steps", "10", "--net"])
+    monkeypatch.setattr(
+        sys, "argv", ["run.py", "--firmware", str(firmware_dir), "--headless", "--max-steps", "10", "--net"]
+    )
     assert run_mod.main() == 0
     assert captured["kwargs"]["enable_net"] is True
     assert captured["kwargs"]["enable_https_proxy"] is True
@@ -428,44 +428,45 @@ def test_net_flag_auto_enables_virtual_sim_and_cli(tmp_path: Path, monkeypatch) 
     monkeypatch.setattr(
         sys,
         "argv",
-        ["run.py", "--firmware", str(FW_DIR), "--headless", "--max-steps", "10", "--net", "--no-https-proxy"],
+        ["run.py", "--firmware", str(firmware_dir), "--headless", "--max-steps", "10", "--net", "--no-https-proxy"],
     )
     assert run_mod.main() == 0
     assert captured["kwargs"]["enable_net"] is True
     assert captured["kwargs"]["enable_https_proxy"] is False
 
 
-def test_firmware_boot_with_network_bridge_and_live_socket_flow(tmp_path: Path) -> None:
+def test_firmware_boot_with_network_bridge_and_live_socket_flow(
+    tmp_path: Path, firmware_dir: Path, base_nand_image: Path, base_sd_image: Path
+) -> None:
     nand_img = tmp_path / "net_nand.img"
     sd_img = tmp_path / "net_sd.img"
-    shutil.copy2(PROJECT_DIR / "nand_fat.img", nand_img)
-    shutil.copy2(PROJECT_DIR / "sd_card.img", sd_img)
+    shutil.copy2(base_nand_image, nand_img)
+    shutil.copy2(base_sd_image, sd_img)
 
-    m = MT6235Machine(
-        FW_DIR,
+    with MT6235Machine(
+        firmware_dir,
         disk_path=nand_img,
         sd_path=sd_img,
         enable_sd=True,
         enable_camera=False,
         enable_net=True,
         enable_https_proxy=True,
-    )
-    skipper = BootAnimSkipper(m)
+    ) as m:
+        skipper = BootAnimSkipper(m)
 
-    def wait_ticks(ticks: int) -> None:
-        target = m.tdma_ticks + ticks
-        while m.tdma_ticks < target and m.diag.fatal_error is None:
-            ok, _ = m.step_slice(250_000)
-            skipper.step()
-            assert ok, m.diag.fatal_error
+        def wait_ticks(ticks: int) -> None:
+            target = m.tdma_ticks + ticks
+            while m.tdma_ticks < target and m.diag.fatal_error is None:
+                ok, _ = m.step_slice(250_000)
+                skipper.step()
+                assert ok, m.diag.fatal_error
 
-    def tap(key: str, post_ticks: int = 160) -> None:
-        assert m.keypad.press(key)
-        wait_ticks(25)
-        assert m.keypad.release(key)
-        wait_ticks(post_ticks)
+        def tap(key: str, post_ticks: int = 160) -> None:
+            assert m.keypad.press(key)
+            wait_ticks(25)
+            assert m.keypad.release(key)
+            wait_ticks(post_ticks)
 
-    try:
         while "EntryIdleScreen" not in m.milestones_hit and m.total_steps < 120_000_000:
             ok, _ = m.step_slice(250_000)
             skipper.step()
@@ -479,12 +480,6 @@ def test_firmware_boot_with_network_bridge_and_live_socket_flow(tmp_path: Path) 
         tap("RIGHT", 100)
         tap("OK", 250)
         assert m.diag.fatal_error is None
-    finally:
-        m.network.shutdown()
-        m.audio.shutdown()
-        m.disk.flush()
-        if m.sd_disk is not None:
-            m.sd_disk.close()
 
 
 def test_html_xhtml_mp_and_image_transcoding() -> None:
@@ -647,3 +642,125 @@ def test_icache_invalidation_dual_alias_and_cp15_hooks() -> None:
     for addr in (0x1000, 0x1010, 0x1020, 0x1030):
         assert addr in hooks._hooks
     assert 0x1040 in hooks._patched
+
+
+def test_proxy_request_response_decompress_and_image_size_limits() -> None:
+    bomb_payload = gzip.compress(b"A" * 4096)
+    huge_raw_png = io.BytesIO()
+    Image.new("RGB", (600, 600), (10, 20, 30)).save(huge_raw_png, format="PNG")
+    huge_png_bytes = huge_raw_png.getvalue()
+
+    class _UpstreamHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/big_resp":
+                body = b"X" * 8192
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/bomb":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(bomb_payload)))
+                self.end_headers()
+                self.wfile.write(bomb_payload)
+            elif self.path == "/huge_img":
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(huge_png_bytes)))
+                self.end_headers()
+                self.wfile.write(huge_png_bytes)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+        def do_POST(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _UpstreamHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    proxy = HttpForwardingProxy(
+        timeout=5.0,
+        max_request_body_bytes=512,
+        max_response_body_bytes=4096,
+        max_decompressed_bytes=1024,
+        max_image_pixels=100_000,
+    )
+    # Note: huge_png_bytes is small in file size (<4 KiB) but 600x600 = 360,000 px > 100,000 px!
+    assert len(huge_png_bytes) < 4096
+
+    try:
+        # 1. Oversized Content-Length request -> 413 Payload Too Large
+        with socket.create_connection((proxy.host, proxy.port), timeout=5.0) as s:
+            s.sendall(
+                f"POST http://127.0.0.1:{port}/post HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\nContent-Length: 9999999\r\n\r\n".encode("ascii")
+            )
+            resp = _recv_all(s)
+        assert b"413 Payload Too Large" in resp
+
+        # 2. Invalid/negative Content-Length -> 400 Bad Request
+        with socket.create_connection((proxy.host, proxy.port), timeout=5.0) as s:
+            s.sendall(
+                f"POST http://127.0.0.1:{port}/post HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\nContent-Length: -5\r\n\r\n".encode("ascii")
+            )
+            resp_neg = _recv_all(s)
+        assert b"400 Bad Request" in resp_neg
+
+        # 3. Oversized chunked request -> 413 Payload Too Large
+        chunk_body = b"400\r\n" + (b"Z" * 0x400) + b"\r\n0\r\n\r\n"
+        with socket.create_connection((proxy.host, proxy.port), timeout=5.0) as s:
+            s.sendall(
+                f"POST http://127.0.0.1:{port}/post HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n\r\n".encode("ascii")
+                + chunk_body
+            )
+            resp_chunk = _recv_all(s)
+        assert b"413 Payload Too Large" in resp_chunk
+
+        # 4. Oversized upstream response -> 502 Bad Gateway
+        with socket.create_connection((proxy.host, proxy.port), timeout=5.0) as s:
+            s.sendall(f"GET http://127.0.0.1:{port}/big_resp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode("ascii"))
+            resp_big = _recv_all(s)
+        assert b"502 Bad Gateway" in resp_big and b"exceeds limit" in resp_big
+
+        # 5. Gzip bomb exceeding max_decompressed_bytes -> 502 Bad Gateway
+        with socket.create_connection((proxy.host, proxy.port), timeout=5.0) as s:
+            s.sendall(f"GET http://127.0.0.1:{port}/bomb HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode("ascii"))
+            resp_bomb = _recv_all(s)
+        assert b"502 Bad Gateway" in resp_bomb and b"Decompressed response" in resp_bomb
+
+        # 6. Oversized image pixels -> ImageTooLargeError / 502 Bad Gateway
+        with pytest.raises(ImageTooLargeError):
+            _transcode_image(huge_png_bytes, "image/png", max_pixels=100_000)
+        with socket.create_connection((proxy.host, proxy.port), timeout=5.0) as s:
+            s.sendall(f"GET http://127.0.0.1:{port}/huge_img HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode("ascii"))
+            resp_img = _recv_all(s)
+        assert b"502 Bad Gateway" in resp_img and b"exceed limit" in resp_img
+
+        # 7. Active proxy handler thread tracking cleans up after connections close
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with proxy._threads_lock:
+                if len(proxy._active_threads) == 0:
+                    break
+            time.sleep(0.01)
+        with proxy._threads_lock:
+            assert len(proxy._active_threads) == 0
+    finally:
+        proxy.shutdown()
+        srv.shutdown()
+        srv.server_close()

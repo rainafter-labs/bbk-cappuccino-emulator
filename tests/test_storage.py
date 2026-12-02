@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import struct
+import zipfile
 from pathlib import Path
 
+from mtk6235.firmware import resolve_factory_archive
 from mtk6235.hle.storage_fdm5 import SECTOR_SIZE, VirtualBlockDisk, VirtualNandDisk
 from mtk6235.storage.mkdisk import build_nand_fat_image, build_sd_fat_image, read_fat16_file_from_disk
-
-FW_DIR = Path(__file__).resolve().parent.parent / "firmware"
 
 
 def _parse_fat_entries(raw: bytes) -> dict[str, tuple[int, int, int]]:
@@ -46,9 +46,10 @@ def _parse_fat_entries(raw: bytes) -> dict[str, tuple[int, int, int]]:
     return entries
 
 
-def test_build_nand_fat_image_and_virtual_disk(tmp_path: Path) -> None:
+def test_build_nand_fat_image_and_virtual_disk(tmp_path: Path, firmware_dir: Path) -> None:
     img_path = tmp_path / "test_nand.img"
-    rar_path = FW_DIR / "i518B_C_4.08.rar"
+    rar_path = resolve_factory_archive(firmware_dir)
+    assert rar_path is not None
     total_sectors = build_nand_fat_image(img_path, rar_path=rar_path)
     assert total_sectors == 65536 + 65536
 
@@ -120,8 +121,7 @@ def test_sd_fat_image_and_guest_file_reader(tmp_path: Path) -> None:
     )
     assert total_secs == 40_000
 
-    sd = VirtualBlockDisk(sd_img)
-    try:
+    with VirtualBlockDisk(sd_img) as sd:
         assert read_fat16_file_from_disk(sd, 63, r"系统文件\Englishto\1在餐厅中（1）.dzd") == p1
         assert read_fat16_file_from_disk(sd, 63, "系统文件/PhoneNumberQuery.dat") == p2
         assert read_fat16_file_from_disk(sd, 63, "系统文件/missing.bin") is None
@@ -130,5 +130,41 @@ def test_sd_fat_image_and_guest_file_reader(tmp_path: Path) -> None:
         assert sd.write_sectors(12, 1, buf)
         assert sd.read_sectors(12, 1) == buf
         sd.flush()
-    finally:
-        sd.close()
+
+
+def test_build_nand_from_config_dir_and_zip_and_custom_sd_mappings(tmp_path: Path) -> None:
+    cfg_dir = tmp_path / "extracted_cfg"
+    (cfg_dir / "@Java").mkdir(parents=True)
+    (cfg_dir / "@Java" / "ENCRKEY").write_bytes(b"KEY123")
+    (cfg_dir / "Resource.irf").write_bytes(b"IRF_PAYLOAD")
+
+    nand_from_dir = tmp_path / "dir_nand.img"
+    build_nand_fat_image(nand_from_dir, config_dir=cfg_dir)
+    with VirtualNandDisk(nand_from_dir) as d1:
+        assert read_fat16_file_from_disk(d1, 63, "@Java/ENCRKEY") == b"KEY123"
+        assert read_fat16_file_from_disk(d1, 65536, "Resource.irf") == b"IRF_PAYLOAD"
+        assert read_fat16_file_from_disk(d1, 65536, "test.txt") == b"BBK_FACTORY_DATA_OK\n"
+
+    zip_path = tmp_path / "factory.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("config/@Java/0.jar", b"JAR_DATA")
+        zf.writestr("config/systemring.dat", b"RING")
+    nand_from_zip = tmp_path / "zip_nand.img"
+    build_nand_fat_image(nand_from_zip, archive_path=zip_path)
+    with VirtualNandDisk(nand_from_zip) as d2:
+        assert read_fat16_file_from_disk(d2, 63, "@Java/0.jar") == b"JAR_DATA"
+        assert read_fat16_file_from_disk(d2, 65536, "systemring.dat") == b"RING"
+
+    pack_dir = tmp_path / "custom_pack"
+    (pack_dir / "src_music").mkdir(parents=True)
+    (pack_dir / "src_music" / "song.mp3").write_bytes(b"MP3BYTES")
+    sd_img = tmp_path / "mapped_sd.img"
+    build_sd_fat_image(
+        sd_img,
+        pack_dir=pack_dir,
+        pack_mappings={"src_music": "音乐"},
+        total_sectors=40_000,
+        sectors_per_cluster=4,
+    )
+    with VirtualBlockDisk(sd_img) as sd:
+        assert read_fat16_file_from_disk(sd, 63, "音乐/song.mp3") == b"MP3BYTES"

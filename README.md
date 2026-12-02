@@ -1,6 +1,14 @@
 # BBK i518B (MT6235B) Unicorn Emulator
 
-Unicorn Engine ARM926EJ-S instruction-level emulator prototype for **BBK i518B** (`MT6235B` / `Nucleus RTOS` / `MAUI`).
+Unicorn Engine ARM926EJ-S instruction-level emulator for **BBK i518B** (`MT6235B` / `Nucleus RTOS` / `MAUI`).
+
+## Project Layout
+
+- `src/mtk6235/`: Emulator package (`config/`, `firmware/`, `storage/`, `core/`, `mmio/`, `hle/`, `ui/`, `cli.py`).
+- `emulator.example.toml`: Configuration template (copy to `emulator.toml`, ignored by git).
+- `data/`: Local runtime artifacts (ignored by git: `nand_fat.img`, `sd_card.img`, frame dumps).
+- `run.py`: Thin backward-compatible launcher forwarding to `mtk6235.cli:main`.
+- `tests/`: Unit and integration test suite.
 
 ## Quick Start
 
@@ -10,19 +18,31 @@ Unicorn Engine ARM926EJ-S instruction-level emulator prototype for **BBK i518B**
 uv sync
 ```
 
-2. Ensure `firmware/` points to the extracted `BBK_i518B` firmware directory containing `ROM`, `SECONDARY_ROM`, `DEMAND_PAGING_ROM0`, `i518B_C_4.08.sym`, and `i518B_C_4.08.rar`.
+2. Configure firmware, factory package, and SD card paths in `emulator.toml`:
+
+```bash
+cp emulator.example.toml emulator.toml
+# Edit emulator.toml to point [firmware].dir and [storage.sd].pack_dir to your local assets
+```
+
+`emulator.toml` supports `~` and `${VAR}` environment variable interpolation. For CI or quick path overrides, 7 path environment variables are also supported:
+`MTK6235_CONFIG`, `MTK6235_FIRMWARE_DIR`, `MTK6235_FACTORY_ARCHIVE`, `MTK6235_FACTORY_CONFIG_DIR`, `MTK6235_NAND_IMAGE`, `MTK6235_SD_IMAGE`, `MTK6235_SD_PACK_DIR`.
+
+Configuration precedence (lowest to highest): defaults < `emulator.toml` < core path env vars (`MTK6235_*`) < CLI arguments.
 
 3. Run headless and capture LCD frames (240x320 PNGs):
 
 ```bash
-uv run python run.py --headless --max-steps 80000000 --dump-fb out_frames/
+uv run mtk6235 --headless --max-steps 80000000 --dump-fb data/frames/
 ```
 
-4. Run interactive SDL2/Pygame window (2x scaled 480x640):
+4. Run interactive SDL2/Pygame window (2x scaled 480x640, with virtual SIM + networking):
 
 ```bash
-uv run python run.py --scale 2
+uv run mtk6235 --scale 2 --skip-boot-anim --net
 ```
+
+You can also invoke via `uv run python -m mtk6235` or `uv run python run.py`.
 
 ## Key Mapping
 
@@ -41,5 +61,5 @@ uv run python run.py --scale 2
 ## Tests
 
 ```bash
-uv run pytest
+uv run pytest -v
 ```
