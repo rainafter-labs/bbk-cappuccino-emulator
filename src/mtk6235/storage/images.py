@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import os
 import shutil
 import struct
 import subprocess
 import tempfile
+import unicodedata
 import zipfile
 from collections.abc import Mapping
 from pathlib import Path
 
 from ..config.schema import DEFAULT_SD_PACK_MAPPINGS
+from ..platform import WINDOWS_7ZIP_PATHS, WINDOWS_WINRAR_PATHS, resolve_binary, subprocess_kwargs
 from .fat16 import SECTOR_SIZE, Fat16PartitionBuilder
 
 
@@ -21,38 +24,94 @@ def _copy_tree_contents(src_dir: Path, dst_dir: Path) -> None:
             shutil.copy2(item, dst)
 
 
+def _find_extracted_config_dir(root: Path) -> Path | None:
+    direct = root / "config"
+    if direct.is_dir():
+        return direct
+    for item in sorted(root.iterdir(), key=lambda p: p.name):
+        if item.is_dir() and item.name.lower() == "config":
+            return item
+    for item in sorted(root.iterdir(), key=lambda p: p.name):
+        if item.is_dir():
+            for sub in sorted(item.iterdir(), key=lambda p: p.name):
+                if sub.is_dir() and sub.name.lower() == "config":
+                    return sub
+    return None
+
+
 def _extract_factory_archive(archive_path: Path, staging: Path, *, unrar_bin: str = "unrar") -> None:
     suffix = archive_path.suffix.lower()
     if suffix == ".zip":
-        with tempfile.TemporaryDirectory() as td:
-            tmp_zip = Path(td) / "zip"
-            tmp_zip.mkdir()
-            with zipfile.ZipFile(archive_path, "r") as zf:
-                for member in zf.infolist():
-                    norm = member.filename.replace("\\", "/").lstrip("/")
-                    if ".." in Path(norm).parts:
-                        continue
-                    if norm == "config" or norm.startswith("config/"):
-                        zf.extract(member, tmp_zip)
-            cfg_dir = tmp_zip / "config"
-            if cfg_dir.is_dir():
-                _copy_tree_contents(cfg_dir, staging)
+        staging_resolved = staging.resolve()
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for member in zf.infolist():
+                raw_norm = member.filename.replace("\\", "/")
+                is_dir_entry = member.is_dir() or raw_norm.endswith("/")
+                parts = [p for p in raw_norm.split("/") if p]
+                if not parts or parts[0].lower() != "config":
+                    continue
+                if any(part in (".", "..") or ":" in part for part in parts):
+                    continue
+                rel_parts = parts[1:]
+                if not rel_parts:
+                    continue
+                dst = staging.joinpath(*rel_parts)
+                if not dst.resolve().is_relative_to(staging_resolved):
+                    continue
+                if is_dir_entry:
+                    dst.mkdir(parents=True, exist_ok=True)
+                else:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(member, "r") as src_f, open(dst, "wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f)
         return
 
     with tempfile.TemporaryDirectory() as td:
         tmp_rar = Path(td) / "rar"
         tmp_rar.mkdir()
-        try:
-            subprocess.check_call(
-                [unrar_bin, "x", "-y", "-idq", str(archive_path), "config/*", str(tmp_rar)]
+        is_default_unrar = unrar_bin.strip().lower() in ("unrar", "unrar.exe")
+        unrar_exe = resolve_binary(
+            unrar_bin,
+            platform_paths=WINDOWS_WINRAR_PATHS if is_default_unrar else (),
+        )
+        cmd: list[str] | None = None
+        if unrar_exe is not None:
+            cmd = [unrar_exe, "x", "-y", "-idq", str(archive_path), "config/*", f"{tmp_rar}{os.sep}"]
+        elif is_default_unrar:
+            sevenzip_exe = resolve_binary(
+                "7z",
+                extra_names=("7zz", "7za"),
+                platform_paths=WINDOWS_7ZIP_PATHS,
             )
-        except FileNotFoundError as exc:
+            if sevenzip_exe is not None:
+                cmd = [sevenzip_exe, "x", "-y", "-bd", f"-o{tmp_rar}", str(archive_path), "config"]
+            else:
+                unar_exe = resolve_binary("unar")
+                if unar_exe is not None:
+                    cmd = [unar_exe, "-quiet", "-force-overwrite", "-o", str(tmp_rar), str(archive_path)]
+                else:
+                    bsdtar_exe = resolve_binary("bsdtar")
+                    if bsdtar_exe is not None:
+                        cmd = [bsdtar_exe, "-xf", str(archive_path), "-C", str(tmp_rar)]
+
+        if cmd is None:
             raise FileNotFoundError(
                 f"Extraction tool {unrar_bin!r} not found for {archive_path}. "
-                "Install unrar, configure storage.nand.unrar_bin, or provide storage.nand.factory_config_dir."
+                "Install unrar, 7z/7zz, unar, or bsdtar; configure storage.nand.unrar_bin; "
+                "convert the archive to .zip; or provide storage.nand.factory_config_dir."
+            )
+
+        try:
+            subprocess.check_call(cmd, **subprocess_kwargs())
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(
+                f"Extraction tool {cmd[0]!r} not found for {archive_path}. "
+                "Install unrar, 7z/7zz, unar, or bsdtar; configure storage.nand.unrar_bin; "
+                "convert the archive to .zip; or provide storage.nand.factory_config_dir."
             ) from exc
-        cfg_dir = tmp_rar / "config"
-        if cfg_dir.is_dir():
+
+        cfg_dir = _find_extracted_config_dir(tmp_rar)
+        if cfg_dir is not None:
             _copy_tree_contents(cfg_dir, staging)
 
 
@@ -134,8 +193,16 @@ def build_sd_fat_image(
 
     root_items: list[tuple[str, Path]] = []
     if pack_dir is not None and pack_dir.exists():
+        nfc_children: dict[str, Path] | None = None
         for host_name, guest_name in mappings.items():
             src = pack_dir / host_name
+            if not src.exists():
+                if nfc_children is None:
+                    nfc_children = {
+                        unicodedata.normalize("NFC", item.name): item
+                        for item in pack_dir.iterdir()
+                    }
+                src = nfc_children.get(unicodedata.normalize("NFC", host_name), src)
             if src.exists():
                 root_items.append((guest_name, src))
     if extra_tree is not None and extra_tree.exists():

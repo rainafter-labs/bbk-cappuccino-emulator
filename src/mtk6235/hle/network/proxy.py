@@ -10,6 +10,7 @@ import urllib.parse
 import zlib
 
 from ...config.schema import NetworkConfig
+from ...platform import create_default_ssl_context, is_windows
 from .constants import _DEAD_RELAY_HOSTS
 from .transcoder import (
     _XHTML_MP_HEADER,
@@ -245,7 +246,7 @@ class HttpForwardingProxy:
         self.host = cfg.proxy_host if host is None else host
         bind_port = cfg.proxy_port if port is None else port
         self.timeout = cfg.timeout if timeout is None else timeout
-        self.ssl_context = ssl_context or ssl.create_default_context()
+        self.ssl_context = ssl_context or create_default_ssl_context()
         self.max_request_body_bytes = (
             cfg.max_request_body_bytes if max_request_body_bytes is None else max_request_body_bytes
         )
@@ -267,7 +268,11 @@ class HttpForwardingProxy:
         )
 
         self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if is_windows():
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._srv.bind((self.host, bind_port))
         self._srv.listen(32)
         self._srv.settimeout(0.2)

@@ -1,13 +1,11 @@
 from __future__ import annotations
 
 import os
-import re
 from collections.abc import Mapping
 from pathlib import Path
 
+from ..platform import expand_env_and_user
 from .schema import EmulatorConfig
-
-_ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 
 SUPPORTED_ENV_VARS: tuple[str, ...] = (
     "MTK6235_CONFIG",
@@ -26,16 +24,8 @@ def expand_path(
     base_dir: Path | None = None,
     env: Mapping[str, str] | None = None,
 ) -> Path:
-    """Expand ${VAR}/$VAR and ~ in a path, resolving relative paths against base_dir."""
-    lookup = os.environ if env is None else env
-    text = str(raw)
-
-    def _subst(match: re.Match[str]) -> str:
-        name = match.group(1) or match.group(2)
-        return lookup.get(name, match.group(0))
-
-    expanded = _ENV_VAR_RE.sub(_subst, text)
-    expanded = os.path.expanduser(expanded)
+    """Expand ${VAR}/$VAR/%VAR% and ~ in a path, resolving relative paths against base_dir."""
+    expanded = expand_env_and_user(raw, env=env)
     path = Path(expanded)
     if not path.is_absolute() and base_dir is not None:
         path = Path(os.path.normpath(base_dir / path))

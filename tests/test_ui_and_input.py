@@ -14,6 +14,7 @@ from unicorn.arm_const import UC_ARM_REG_R0
 from mtk6235.hle.audio import (
     SAMPLE_RATE,
     AudioController,
+    _find_soundfont,
     _pcm_to_wav,
     _play_style_loops,
     _repeats_to_loops,
@@ -26,6 +27,7 @@ from mtk6235.machine import SECONDARY_ROM_OFFSET, MT6235Machine
 from mtk6235.mmio.cirq import CirqDevice
 from mtk6235.mmio.keypad import KEY_INDEX, KeypadDevice
 from mtk6235.mmio.lcd import LCD_HEIGHT, LCD_WIDTH, LcdDevice
+from mtk6235.platform import resolve_binary
 from mtk6235.storage.mkdisk import build_sd_fat_image
 from run import BootAnimSkipper
 
@@ -506,7 +508,7 @@ def test_audio_decoders_midi_imelody_and_loop_styles(firmware_dir: Path) -> None
     midi_off = 0xAAD65A - SECONDARY_ROM_OFFSET
     midi_bytes = sec_rom[midi_off : midi_off + 0x123B]
     assert midi_bytes.startswith(b"MThd")
-    if shutil.which("fluidsynth") is not None:
+    if resolve_binary("fluidsynth") is not None and _find_soundfont() is not None:
         wav1 = decode_media_to_wav(midi_bytes)
         assert wav1 is not None and len(wav1) > 10_000
         assert wav1[:4] == b"RIFF" and wav1[8:12] == b"WAVE"

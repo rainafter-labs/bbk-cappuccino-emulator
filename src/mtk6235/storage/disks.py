@@ -55,11 +55,23 @@ class VirtualBlockDisk:
     def __init__(self, image_path: str | Path) -> None:
         self.image_path = Path(image_path)
         self._file = open(self.image_path, "r+b")
-        self._mm = mmap.mmap(self._file.fileno(), 0)
-        self.size = len(self._mm)
-        assert self.size % SECTOR_SIZE == 0
-        self.total_sectors = self.size // SECTOR_SIZE
-        self.mounted = False
+        self._mm: mmap.mmap | None = None
+        try:
+            self._mm = mmap.mmap(self._file.fileno(), 0)
+            self.size = len(self._mm)
+            if self.size == 0 or self.size % SECTOR_SIZE != 0:
+                raise ValueError(
+                    f"Block disk image {self.image_path} size ({self.size} bytes) "
+                    f"must be a non-zero multiple of {SECTOR_SIZE}"
+                )
+            self.total_sectors = self.size // SECTOR_SIZE
+            self.mounted = False
+        except Exception:
+            if self._mm is not None and not self._mm.closed:
+                self._mm.close()
+            if not self._file.closed:
+                self._file.close()
+            raise
 
     def read_sectors(self, sector: int, count: int) -> bytes | None:
         if sector < 0 or count < 0 or sector + count > self.total_sectors or self._mm.closed:

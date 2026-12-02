@@ -21,6 +21,13 @@ def _as_opt_path(
     return expand_path(str(val), base_dir=base_dir, env=env)
 
 
+def _expand_bin(raw: Any, *, base_dir: Path, env: Mapping[str, str]) -> str:
+    text = str(raw).strip()
+    if any(ch in text for ch in ("/", "\\", "~", "$", "%")):
+        return str(expand_path(text, base_dir=base_dir, env=env))
+    return text
+
+
 def _apply_toml_dict(
     cfg: EmulatorConfig,
     data: dict[str, Any],
@@ -54,7 +61,7 @@ def _apply_toml_dict(
             if "auto_build" in nand:
                 cfg.storage.nand.auto_build = bool(nand["auto_build"])
             if "unrar_bin" in nand and nand["unrar_bin"]:
-                cfg.storage.nand.unrar_bin = str(nand["unrar_bin"])
+                cfg.storage.nand.unrar_bin = _expand_bin(nand["unrar_bin"], base_dir=base_dir, env=env)
 
         sd = storage.get("sd")
         if isinstance(sd, dict):
@@ -97,7 +104,7 @@ def _apply_toml_dict(
                 setattr(cfg.audio, key, float(audio[key]))
         for key in ("ffmpeg_bin", "fluidsynth_bin"):
             if key in audio and audio[key]:
-                setattr(cfg.audio, key, str(audio[key]))
+                setattr(cfg.audio, key, _expand_bin(audio[key], base_dir=base_dir, env=env))
 
     camera = data.get("camera")
     if isinstance(camera, dict):
@@ -110,7 +117,7 @@ def _apply_toml_dict(
             if key in camera and camera[key] is not None:
                 setattr(cfg.camera, key, int(camera[key]))
         if "ffmpeg_bin" in camera and camera["ffmpeg_bin"]:
-            cfg.camera.ffmpeg_bin = str(camera["ffmpeg_bin"])
+            cfg.camera.ffmpeg_bin = _expand_bin(camera["ffmpeg_bin"], base_dir=base_dir, env=env)
 
     network = data.get("network")
     if isinstance(network, dict):

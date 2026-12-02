@@ -4,9 +4,18 @@ import array
 import math
 import re
 import struct
+import sys
 from functools import lru_cache
 
 SAMPLE_RATE = 44_100
+
+
+def _array_i16_le_bytes(buf: array.array) -> bytes:
+    if sys.byteorder == "big":
+        swapped = array.array("h", buf)
+        swapped.byteswap()
+        return swapped.tobytes()
+    return buf.tobytes()
 
 _NOTE_SEMITONES = {"c": 0, "d": 2, "e": 4, "f": 5, "g": 7, "a": 9, "b": 11}
 _IMY_REPEAT_RE = re.compile(r"\(([^()]*)\)@(\d+)")
@@ -64,7 +73,7 @@ def synthesize_dual_tone(
     clamped_ms = min(max(duration_ms if duration_ms > 0 else 180, 10), 5000)
     buf = array.array("h")
     _append_dual_tone_samples(buf, freq1, freq2, clamped_ms, gain, sample_rate=sample_rate)
-    return buf.tobytes()
+    return _array_i16_le_bytes(buf)
 
 
 def synthesize_tone_sequence(
@@ -86,7 +95,7 @@ def synthesize_tone_sequence(
             gap = min(off_ms, 2500 - total_ms)
             _append_dual_tone_samples(buf, 0, 0, gap, gain, silence=True, sample_rate=sample_rate)
             total_ms += gap
-    return buf.tobytes()
+    return _array_i16_le_bytes(buf)
 
 
 def _pcm_to_wav(pcm_bytes: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:
@@ -244,4 +253,4 @@ def synthesize_imelody_to_wav(
 
     if note_count == 0 or not buf:
         return None
-    return _pcm_to_wav(buf.tobytes(), sample_rate=sample_rate)
+    return _pcm_to_wav(_array_i16_le_bytes(buf), sample_rate=sample_rate)

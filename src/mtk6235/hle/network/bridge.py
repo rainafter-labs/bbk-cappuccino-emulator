@@ -331,7 +331,12 @@ class HostNetworkBridge:
             while not vsock.closed and not self._shutting_down:
                 try:
                     data, addr = sock.recvfrom(8192)
+                except ConnectionResetError:
+                    # Windows raises WSAECONNRESET (10054) on UDP sockets after ICMP Port Unreachable.
+                    continue
                 except OSError:
+                    break
+                if vsock.closed or self._shutting_down or addr is None:
                     break
                 ip_b = socket.inet_aton(addr[0])
                 with vsock.lock:
@@ -427,6 +432,10 @@ class HostNetworkBridge:
             return SOC_INVALID_SOCKET
         vsock.closed = True
         if vsock.host_sock is not None:
+            try:
+                vsock.host_sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 vsock.host_sock.close()
             except OSError:

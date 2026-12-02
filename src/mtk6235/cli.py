@@ -6,7 +6,8 @@ from collections.abc import Sequence
 from .config.loader import load_config
 from .core.boot_skipper import BootAnimSkipper
 from .core.machine import MT6235Machine
-from .hle.camera import discover_v4l2_device
+from .hle.camera import discover_camera_device
+from .platform import configure_console_io
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -54,7 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--camera",
         default=None,
-        help="Host V4L2 camera device (e.g. /dev/video0), 'auto', or 'synthetic' (default: auto-detect in GUI mode)",
+        help="Host camera device (Linux: /dev/video0, macOS: 0, Windows: video=<name>), 'auto', or 'synthetic' (default: auto-detect in GUI mode)",
     )
     parser.add_argument("--no-camera", action="store_true", default=None, help="Disable camera HLE redirection")
     parser.add_argument(
@@ -77,6 +78,7 @@ def main(
     *,
     machine_cls: type[MT6235Machine] = MT6235Machine,
 ) -> int:
+    configure_console_io()
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -124,7 +126,7 @@ def main(
     elif cfg.camera.device is not None:
         camera_dev = cfg.camera.device
     elif not cfg.runtime.headless:
-        camera_dev = discover_v4l2_device(cfg.camera.ffmpeg_bin) or "synthetic"
+        camera_dev = discover_camera_device(cfg.camera.ffmpeg_bin) or "synthetic"
     else:
         camera_dev = "synthetic"
     cfg.camera.device = camera_dev
@@ -175,6 +177,8 @@ def main(
             print("Halted state:")
             print(machine.status_summary())
             return 0 if machine.diag.fatal_error is None else 1
+        except KeyboardInterrupt:
+            return 130
         finally:
             if hasattr(machine, "close"):
                 machine.close()

@@ -17,6 +17,7 @@ LCD_ORIGIN = 512
 _RGB565_MASKS = (0xF800, 0x07E0, 0x001F, 0)
 _RGB24_MASKS = (0x0000FF, 0x00FF00, 0xFF0000, 0)
 _BGR24_MASKS = (0xFF0000, 0x00FF00, 0x0000FF, 0)
+_BGRA32_MASKS = (0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000)
 
 
 def _build_rgb565_lut() -> list[tuple[int, int, int]]:
@@ -147,7 +148,7 @@ class LcdDevice:
             elif kind == "bgr24":
                 surf = pygame.Surface((w, h), 0, 24, _BGR24_MASKS)
             elif kind == "bgra32":
-                surf = pygame.Surface((w, h), pygame.SRCALPHA, 32)
+                surf = pygame.Surface((w, h), pygame.SRCALPHA, 32, _BGRA32_MASKS)
             else:
                 raise ValueError(f"Unknown surface kind: {kind}")
             self._surface_cache[key] = surf

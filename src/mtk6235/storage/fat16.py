@@ -1,10 +1,16 @@
 from __future__ import annotations
 
 import struct
+import unicodedata
 from pathlib import Path
 from typing import Protocol
 
 SECTOR_SIZE = 512
+_IGNORED_HOST_NAMES = frozenset({"thumbs.db", "desktop.ini", "icon\r"})
+
+
+def _should_skip_host_entry(name: str) -> bool:
+    return name.startswith(".") or name.lower() in _IGNORED_HOST_NAMES
 
 
 def _sfn_checksum(sfn11: bytes) -> int:
@@ -193,7 +199,7 @@ class Fat16PartitionBuilder:
             entries.extend(self._make_dirent(b"..         ", 0x10, 0, 0))
 
         for child in sorted(host_dir.iterdir(), key=lambda p: p.name):
-            if child.name.startswith("."):
+            if _should_skip_host_entry(child.name):
                 continue
             self._append_host_child(child, entries, child_dotdot_offsets, dir_sfns)
         return entries, child_dotdot_offsets
@@ -207,7 +213,7 @@ class Fat16PartitionBuilder:
         *,
         entry_name: str | None = None,
     ) -> None:
-        name = entry_name or child.name
+        name = unicodedata.normalize("NFC", entry_name or child.name)
         sfn = _make_sfn(name, dir_sfns)
         lfn = _lfn_entries(name, sfn)
         if child.is_dir():

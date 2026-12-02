@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import pygame
 
 from ..machine import TDMA_TICK_SECONDS
 from ..mmio.lcd import LCD_HEIGHT, LCD_WIDTH
+from ..platform import is_macos
 
 if TYPE_CHECKING:
     from ..machine import MT6235Machine
@@ -56,6 +57,55 @@ PC_KEY_MAP: dict[int, str] = {
     pygame.K_F4: "POWER",
 }
 
+_OS_MODIFIER_MASK = pygame.KMOD_META | pygame.KMOD_ALT | pygame.KMOD_CTRL
+
+
+def process_sdl_event(
+    ev: Any,
+    keypad: Any,
+    pressed_keys: set[str],
+    *,
+    platform: str | None = None,
+) -> tuple[bool, bool]:
+    """Handle one SDL event; return (should_quit, had_key_event)."""
+    ev_type = ev.type
+    if ev_type == pygame.QUIT:
+        return True, False
+
+    focus_lost_type = getattr(pygame, "WINDOWFOCUSLOST", -1)
+    if ev_type == focus_lost_type or (
+        ev_type == pygame.ACTIVEEVENT and getattr(ev, "gain", 1) == 0
+    ):
+        if pressed_keys:
+            for key_name in list(pressed_keys):
+                keypad.release(key_name)
+            pressed_keys.clear()
+        return False, False
+
+    if ev_type == pygame.KEYDOWN:
+        mod = int(getattr(ev, "mod", 0))
+        if is_macos(platform) and ev.key == pygame.K_q and (mod & pygame.KMOD_META):
+            return True, False
+        if mod & _OS_MODIFIER_MASK:
+            return False, False
+        mapped = PC_KEY_MAP.get(ev.key)
+        if mapped is not None:
+            keypad.press(mapped)
+            pressed_keys.add(mapped)
+            return False, True
+        return False, False
+
+    if ev_type == pygame.KEYUP:
+        mapped = PC_KEY_MAP.get(ev.key)
+        mod = int(getattr(ev, "mod", 0))
+        if mapped is not None and (mapped in pressed_keys or not (mod & _OS_MODIFIER_MASK)):
+            pressed_keys.discard(mapped)
+            keypad.release(mapped)
+            return False, True
+        return False, False
+
+    return False, False
+
 
 def run_sdl_loop(
     machine: MT6235Machine,
@@ -70,12 +120,22 @@ def run_sdl_loop(
     win_h = LCD_HEIGHT * scale
     title = window_title or "BBK i518B (MT6235B) Emulator"
 
-    try:
-        pygame.mixer.pre_init(44100, -16, 2, 512)
-    except Exception:
-        pass
-    pygame.init()
+    audio_backend = getattr(getattr(machine, "audio", None), "backend", None)
+    audio_enabled = bool(getattr(audio_backend, "enabled", False))
+    sample_rate = int(getattr(audio_backend, "sample_rate", 44100))
+
+    if audio_enabled:
+        try:
+            pygame.mixer.pre_init(sample_rate, -16, 2, 1024)
+        except Exception:
+            pass
+    pygame.display.init()
     screen = pygame.display.set_mode((win_w, win_h))
+    if hasattr(pygame.key, "stop_text_input"):
+        try:
+            pygame.key.stop_text_input()
+        except Exception:
+            pass
     pygame.display.set_caption(title)
     screen.fill((0, 0, 0))
     pygame.display.flip()
@@ -95,25 +155,19 @@ def run_sdl_loop(
     last_stat_ticks = machine.tdma_ticks
     last_stat_frames = machine.lcd.frame_count
     slice_size = max(1, int(getattr(getattr(getattr(machine, "config", None), "runtime", None), "slice_size", 250_000)))
+    pressed_keys: set[str] = set()
 
     try:
         while running:
             frame_start = time.monotonic()
             had_key_event = False
             for ev in pygame.event.get():
-                if ev.type == pygame.QUIT:
+                should_quit, ev_key = process_sdl_event(ev, machine.keypad, pressed_keys)
+                if ev_key:
+                    had_key_event = True
+                if should_quit:
                     running = False
                     break
-                if ev.type == pygame.KEYDOWN:
-                    mapped = PC_KEY_MAP.get(ev.key)
-                    if mapped is not None:
-                        machine.keypad.press(mapped)
-                        had_key_event = True
-                elif ev.type == pygame.KEYUP:
-                    mapped = PC_KEY_MAP.get(ev.key)
-                    if mapped is not None:
-                        machine.keypad.release(mapped)
-                        had_key_event = True
 
             if not running:
                 break
@@ -172,6 +226,8 @@ def run_sdl_loop(
                 last_stat_frames = machine.lcd.frame_count
 
             clock.tick(60)
+    except KeyboardInterrupt:
+        exit_code = 130
     finally:
         if hasattr(machine, "close"):
             machine.close()

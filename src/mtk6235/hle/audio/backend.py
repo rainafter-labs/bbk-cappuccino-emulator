@@ -42,7 +42,7 @@ class HostAudioBackend:
             return True
         try:
             if pygame.mixer.get_init() is None:
-                pygame.mixer.init(frequency=self.sample_rate, size=-16, channels=2, buffer=512)
+                pygame.mixer.init(frequency=self.sample_rate, size=-16, channels=2, buffer=1024)
             pygame.mixer.set_num_channels(_NUM_CHANNELS)
             for idx in range(_NUM_CHANNELS):
                 self._channels[idx] = pygame.mixer.Channel(idx)

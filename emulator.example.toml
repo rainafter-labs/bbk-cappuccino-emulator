@@ -1,6 +1,7 @@
 # BBK i518B (MT6235B) 模拟器配置文件模板
 # 复制本文件为 emulator.toml 并按本机实际路径修改（emulator.toml 已在 .gitignore 中忽略）。
-# 支持使用 ~ 与 ${ENV_VAR} 环境变量插值；相对路径相对于本配置文件所在目录解析。
+# 支持使用 ~、${ENV_VAR}/$ENV_VAR 与 Windows %ENV_VAR% 插值；相对路径相对于本配置文件所在目录解析。
+# 路径建议统一使用正斜杠 `/`（Windows/macOS/Linux 均原生兼容，可避免 TOML 反斜杠转义问题）。
 # 加载优先级：默认值 < emulator.toml < 核心路径环境变量 < CLI 参数
 # 支持的 7 个路径环境变量：
 #   MTK6235_CONFIG / MTK6235_FIRMWARE_DIR / MTK6235_FACTORY_ARCHIVE /
@@ -21,13 +22,14 @@ demand_paging_size = 33554432 # 32 MiB
 [storage.nand]
 # 机身内置 FAT16 双分区镜像（C:\ 与 D:\）
 image_path = "data/nand_fat.img"
-# 出厂资源压缩包（支持 .rar 或 .zip）；留空时在固件目录下自动查找 *.rar
+# 出厂资源压缩包（支持 .rar 或 .zip）；留空时在固件目录下自动查找 *.rar / *.zip
 # factory_archive = "/path/to/firmware_i518B/i518B_C_4.08.rar"
-# 或者直接指定已解压的出厂 config 目录（指定后无需 unrar）
+# 或者直接指定已解压的出厂 config 目录（指定后无需 unrar/7z）
 # factory_config_dir = "/path/to/extracted/config"
 # 额外注入到 C:/D: 根目录的本地目录（可选）
 # extra_dir = ""
 auto_build = true
+# 保持默认 "unrar" 时会自动探测 PATH、Windows WinRAR 目录，并依次回退到 7z/7zz/unar/bsdtar
 unrar_bin = "unrar"
 
 [storage.sd]
@@ -58,8 +60,8 @@ rssi_level = 28
 [audio]
 # enabled 省略或设为 "auto" 时：GUI 模式自动开启，headless 模式自动关闭
 # enabled = true
-# 自定义 SoundFont (.sf2) 路径；留空时自动探测系统常见目录
-# soundfont_path = "/usr/share/soundfonts/FluidR3_GM.sf2"
+# 自定义 SoundFont (.sf2/.sf3) 路径；留空时自动探测 data/ 及 Windows/macOS/Linux 系统常见目录
+# soundfont_path = "data/FluidR3_GM.sf2"
 sample_rate = 44100
 keytone_volume = 0.45
 tone_volume = 0.55
@@ -69,7 +71,8 @@ fluidsynth_bin = "fluidsynth"
 
 [camera]
 enabled = true
-# 留空时 GUI 模式自动探测 /dev/video*，headless 模式使用 "synthetic"；也可填 "/dev/video0" / "auto" / "synthetic"
+# 留空时 GUI 模式自动探测本机摄像头（Linux V4L2 / macOS AVFoundation / Windows DirectShow），
+# headless 模式使用 "synthetic"；也可显式填 "auto" / "synthetic" / "/dev/video0" / "0" / "video=Integrated Webcam"
 # device = "auto"
 source_width = 640
 source_height = 480
