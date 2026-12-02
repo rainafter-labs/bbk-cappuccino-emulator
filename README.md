@@ -42,7 +42,11 @@
 
 ## 模拟原理与架构
 
-![模拟原理与架构图](docs/assets/architecture.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture.svg">
+  <img alt="模拟原理与架构图" src="docs/assets/architecture.svg">
+</picture>
 
 ### 1. 双别名内存映射与轻量级指令插桩
 
@@ -98,7 +102,7 @@
   - `hle/`：HLE 钩子管理、Boot MMU、ILM 注入器、FDM5 存储与虚拟 SIM，以及 `audio/`、`camera/`、`network/` 子系统
   - `ui/`：Pygame/SDL2 交互窗口与键位映射
   - `platform.py`、`cli.py`、`__main__.py`：跨平台二进制/SoundFont 探测与 CLI 入口
-- `docs/assets/`：README 展示用模拟器运行截图（`240×320` PNG）与架构流程图（SVG）。
+- `docs/assets/`：README 展示用模拟器运行截图（`240×320` PNG）与浅色/深色架构流程图（SVG）。
 - `emulator.example.toml`：配置文件模板（复制为 `emulator.toml` 使用，已由 `.gitignore` 忽略）。
 - `data/`：本地运行时产物目录（已由 `.gitignore` 忽略，存放 `nand_fat.img`、`sd_card.img`、抓帧 PNG 与可选 `*.sf2` 音色库）。
 - `run.py`：向后兼容的启动包装脚本（转发至 `mtk6235.cli:main`）。

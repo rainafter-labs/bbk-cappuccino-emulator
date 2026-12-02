@@ -42,40 +42,11 @@ Born out of nostalgia for classic feature phones, this project aims to provide a
 
 ## Emulation Principles & Architecture
 
-```mermaid
-flowchart TB
-    subgraph Host["Host Environment (Windows / macOS / Linux)"]
-        UI["Pygame / SDL2 Window (240x320 scaled · 1.0x RTOS pacing · 8-ch mixer)"]
-        Media["FFmpeg (Webcam & MP3/AAC/AMR/MP4 decode) · FluidSynth (MIDI + SoundFont)"]
-        NetHost["HostNetworkBridge + HttpForwardingProxy (HTTP-to-HTTPS & XHTML-MP transcode)"]
-        StorageHost["Virtual FAT16 Disk Images (NAND C:/D: & TF/SD E:)"]
-    end
-
-    subgraph Core["MT6235Machine Core Orchestrator (Unicorn ARM926EJ-S)"]
-        Mem["Dual-alias RAM 0x00000000 and 0xF0000000 (32 MiB LPSDRAM, synced JIT I-Cache)"]
-        Regions["DEMAND_PAGING_ROM0 (0xF2000000, 32 MiB) · SysRAM · ITCM/DTCM · Trampoline"]
-        Loop["Instruction slices (500k steps/TDMA tick ~4.615ms) · 50-line priority-nested CIRQ"]
-    end
-
-    subgraph MMIO["Memory-Mapped I/O Peripherals (64 KiB page-aligned MmioBus)"]
-        Lcd["LCD 0x90000000 (6 layers / ColorKey / W2M)"]
-        Keypad["Keypad 0x81080000 (80-bit matrix / IRQ 8)"]
-        TimerSim["CIRQ / GPT / TDMA / RTC / NFI / SIM"]
-        Dsp["DSP_IDMA & DSP_SHARE (SHERIF handshakes / IRQ 40)"]
-    end
-
-    subgraph HLE["High-Level Emulation (Single UC_HOOK_INTR + BKPT)"]
-        MmuBoot["Boot / MMU / CP15 cache maintenance hooks"]
-        Ilm["GuestIlmInjector (0x62000000 Thumb-1 trampoline)"]
-        FsSim["FDM5 & SD block storage / Virtual GSM SIM"]
-        Drivers["Audio (synth, decode, progress) / Camera ISP / ABM+SOC Network"]
-    end
-
-    Host <-->|"Framebuffer · Keypad · Media streams · Proxy sockets"| Core
-    Core -->|"MMIO read/write dispatch"| MMIO
-    Core -->|"BKPT trap dispatch"| HLE
-    Ilm -.->|"Inject RTOS ILM at IdleTask.yield"| Core
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture.svg">
+  <img alt="Emulation Principles & Architecture Diagram" src="docs/assets/architecture.svg">
+</picture>
 
 ### 1. Dual-Alias Memory Map & Lightweight Instrumentation
 
@@ -131,7 +102,7 @@ flowchart TB
   - `hle/`: HLE hook manager, Boot MMU, thread-safe ILM injector, FDM5 storage, virtual SIM, and `audio/`, `camera/`, `network/` subsystems
   - `ui/`: Pygame/SDL2 interactive display loop and PC-to-phone key mapping
   - `platform.py`, `cli.py`, `__main__.py`: Cross-platform binary/SoundFont discovery and CLI entrypoint
-- `docs/assets/`: Emulator screenshots (`240×320` PNG) embedded in the READMEs.
+- `docs/assets/`: Emulator screenshots (`240×320` PNG) and light/dark architecture diagrams (SVG) embedded in the READMEs.
 - `emulator.example.toml`: Configuration template (copy to `emulator.toml`, ignored by git).
 - `data/`: Local runtime artifacts (ignored by git: `nand_fat.img`, `sd_card.img`, frame dumps, optional `*.sf2` SoundFont).
 - `run.py`: Thin backward-compatible launcher forwarding to `mtk6235.cli:main`.
