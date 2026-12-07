@@ -269,7 +269,7 @@ def read_frame(stream: BinaryIO) -> Frame | None:
     return Frame(kind=msg_kind, seq=seq, payload=payload_bytes)
 
 
-def write_frame(stream: BinaryIO, wire_bytes: bytes) -> None:
+def write_frame(stream: BinaryIO, wire_bytes: bytes | bytearray | memoryview) -> None:
     """Write encoded frame bytes to stream and flush."""
     stream.write(wire_bytes)
     stream.flush()
@@ -318,7 +318,7 @@ def encode_lcd_frame(
     fmt: int = PIXEL_FMT_RGB24,
 ) -> bytes:
     """Encode an LCD `frame` binary message."""
-    if width <= 0 or height <= 0 or roi_x < 0 or roi_y < 0:
+    if not (0 < width <= 0xFFFF and 0 < height <= 0xFFFF and 0 <= roi_x <= 0xFFFF and 0 <= roi_y <= 0xFFFF):
         raise ProtocolError(f"Invalid LCD frame geometry: {width}x{height} @ ({roi_x}, {roi_y})")
     if fmt == PIXEL_FMT_RGB24:
         bpp = 3
@@ -366,7 +366,7 @@ def encode_camera_frame(
     """Encode a host-to-sidecar `camera_frame` binary message."""
     if fmt != PIXEL_FMT_RGB24:
         raise ProtocolError(f"Unsupported camera pixel format: {fmt}")
-    if width <= 0 or height <= 0:
+    if not (0 < width <= 0xFFFF and 0 < height <= 0xFFFF):
         raise ProtocolError(f"Invalid camera dimensions: {width}x{height}")
     raw = bytes(rgb24)
     expected = width * height * 3
@@ -446,7 +446,7 @@ def encode_screenshot_data(
     """Encode a `screenshot_data` binary message."""
     if fmt not in (SCREENSHOT_FMT_RGB24, SCREENSHOT_FMT_PNG):
         raise ProtocolError(f"Unsupported screenshot format: {fmt}")
-    if width <= 0 or height <= 0:
+    if not (0 < width <= 0xFFFF and 0 < height <= 0xFFFF):
         raise ProtocolError(f"Invalid screenshot dimensions: {width}x{height}")
     raw = bytes(image_bytes)
     if not raw:

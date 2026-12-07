@@ -73,7 +73,6 @@ class SidecarSession:
         self._camera_mode = "external"
         self._pending_sd_enabled: bool | None = None
         self._pending_sd_path: Path | None = None
-        self._paused_audio_channels: list[int] = []
 
     def _send_error(self, code: str, message: str, *, ref_seq: int | None = None, fatal: bool = False) -> None:
         body: dict[str, Any] = {"code": code, "message": message, "fatal": fatal}
@@ -245,6 +244,34 @@ class SidecarSession:
                 self._audio_sink = None
                 self._camera_source = None
 
+    def _perform_reset(self) -> None:
+        """Stop the current machine cleanly before booting a fresh instance."""
+        old_runner = self._runner
+        if old_runner is not None:
+            old_runner.pause()
+        self._close_machine()
+        self.transport.clear_pending_frame()
+        self._booted = False
+        try:
+            self._boot_machine(self._boot_params)
+        except Exception as exc:
+            self._close_machine()
+            self._booted = False
+            self._send_fatal("reset_failed", str(exc))
+            self._halted = True
+            self._exit_code = 1
+
+    def _handle_transport_eof(self) -> None:
+        """Emit a fatal protocol_error and non-zero exit when EOF was caused by a wire read error."""
+        if self._shutdown_requested or self._halted:
+            return
+        err = self.transport.read_error
+        if isinstance(err, (ProtocolError, ValueError)):
+            self.transport.clear_pending_frame()
+            self._send_error("protocol_error", str(err), fatal=True)
+            self._halted = True
+            self._exit_code = 2
+
     def _boot_machine(self, params: dict[str, Any]) -> None:
         cfg = self._build_config_from_boot(params)
         if cfg.firmware.dir is None:
@@ -325,12 +352,24 @@ class SidecarSession:
 
     def _handle_hello(self, frame: Frame) -> bool:
         body = decode_control(frame)
-        min_ver = str(body.get("min_version", ""))
-        max_ver = str(body.get("max_version", ""))
-        if not min_ver or not max_ver:
-            self._send_error("invalid_hello", "hello requires min_version and max_version", ref_seq=frame.seq)
+        raw_min = body.get("min_version")
+        raw_max = body.get("max_version")
+        if (
+            not isinstance(raw_min, str)
+            or not isinstance(raw_max, str)
+            or not raw_min.strip()
+            or not raw_max.strip()
+        ):
+            self._send_error(
+                "invalid_hello",
+                "hello requires non-empty string min_version and max_version",
+                ref_seq=frame.seq,
+                fatal=True,
+            )
             self._exit_code = 2
             return False
+        min_ver = raw_min
+        max_ver = raw_max
         try:
             negotiated = negotiate_version(min_ver, max_ver)
         except ProtocolError as exc:
@@ -371,6 +410,7 @@ class SidecarSession:
         if kind == MsgKind.SHUTDOWN:
             self._shutdown_requested = True
             self._close_machine()
+            self.transport.clear_pending_frame()
             self.transport.send_control(MsgKind.SHUTDOWN_ACK, {"flushed": True})
             return False
 
@@ -472,19 +512,7 @@ class SidecarSession:
                     return False
                 runner.enqueue(lambda s=spd: runner.set_speed(s))
             elif op == "reset":
-                def _do_reset() -> None:
-                    self._close_machine()
-                    self._booted = False
-                    try:
-                        self._boot_machine(self._boot_params)
-                    except Exception as exc:
-                        self._close_machine()
-                        self._booted = False
-                        self._send_fatal("reset_failed", str(exc))
-                        self._halted = True
-                        self._exit_code = 1
-
-                runner.enqueue(_do_reset)
+                self._perform_reset()
             else:
                 self._send_error("invalid_run_control", f"Unknown run_control op: {op!r}", ref_seq=req_seq)
             return False
@@ -580,15 +608,19 @@ class SidecarSession:
                     frame = self.transport.recv(timeout=0.05)
                     if frame is None:
                         if self.transport.eof:
+                            self._handle_transport_eof()
                             break
                         if self._runner is not None:
                             self._runner.drain_commands()
                         continue
+                    prev_runner = self._runner
                     try:
                         if self._handle_runtime_frame(frame):
                             pending_key_event = True
                     except ProtocolError as exc:
                         self._send_error("protocol_error", str(exc), ref_seq=frame.seq)
+                    if self._runner is not prev_runner:
+                        pending_key_event = False
                     if self._runner is not None and not self._shutdown_requested and not self._halted:
                         self._runner.drain_commands()
                     continue
@@ -600,24 +632,33 @@ class SidecarSession:
                     if item is None:
                         saw_eof = True
                         break
+                    prev_runner = self._runner
                     try:
                         if self._handle_runtime_frame(item):
                             had_key_event = True
                     except ProtocolError as exc:
                         self._send_error("protocol_error", str(exc), ref_seq=item.seq)
+                    if self._runner is not prev_runner:
+                        had_key_event = False
                     if self._shutdown_requested or self._halted:
                         break
 
-                if saw_eof or self._shutdown_requested or self._halted:
+                if saw_eof:
+                    self._handle_transport_eof()
+                    break
+                if self._shutdown_requested or self._halted:
                     break
 
                 runner = self._runner
                 machine = self._machine
                 if runner is not None and machine is not None and not runner.paused:
                     ok = runner.run_frame(had_key_event=had_key_event)
+                    if self._runner is not runner or self._machine is not machine or self._halted:
+                        continue
                     if not ok:
                         self._exit_code = runner.exit_code or 1
                         self._halted = True
+                        self.transport.clear_pending_frame()
                         self._send_fatal(
                             "emulation_halted",
                             "Machine halted during slice execution",
@@ -644,13 +685,17 @@ class SidecarSession:
                         next_frame = self.transport.recv(timeout=0.004)
                         if next_frame is None:
                             if self.transport.eof:
+                                self._handle_transport_eof()
                                 break
                         else:
+                            prev_runner = self._runner
                             try:
                                 if self._handle_runtime_frame(next_frame):
                                     pending_key_event = True
                             except ProtocolError as exc:
                                 self._send_error("protocol_error", str(exc), ref_seq=next_frame.seq)
+                            if self._runner is not prev_runner:
+                                pending_key_event = False
         except KeyboardInterrupt:
             self._exit_code = 130
         finally:

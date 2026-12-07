@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections import deque
 import os
 import queue
+import struct
 import sys
 import threading
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Callable
 
 from .protocol import (
     PIXEL_FMT_RGB24,
@@ -47,8 +49,10 @@ class StdioTransport:
 
         # Outbound queues: reliable ordered events + conflated latest LCD frame slot.
         self._out_cond = threading.Condition()
-        self._reliable_out: queue.Queue[bytes] = queue.Queue()
-        self._pending_frame: bytes | None = None
+        self._reliable_out: deque[tuple[int, bytes]] = deque()
+        self._pending_frame: tuple[int, bytearray] | None = None
+        self._emit_order = 0
+        self._last_popped_order = 0
         self._writer_stop = False
         self._writer_drain = True
 
@@ -120,10 +124,10 @@ class StdioTransport:
 
     def _writer_loop(self) -> None:
         while True:
-            wire_bytes: bytes | None = None
+            wire_bytes: bytes | bytearray | None = None
             with self._out_cond:
                 while (
-                    self._reliable_out.empty()
+                    not self._reliable_out
                     and self._pending_frame is None
                     and not self._writer_stop
                 ):
@@ -131,18 +135,29 @@ class StdioTransport:
 
                 if self._writer_stop and not self._writer_drain:
                     break
-                if not self._reliable_out.empty():
-                    wire_bytes = self._reliable_out.get_nowait()
+                if self._reliable_out:
+                    order, wire_bytes = self._reliable_out.popleft()
+                    if order > self._last_popped_order:
+                        self._last_popped_order = order
                 elif self._pending_frame is not None:
-                    wire_bytes = self._pending_frame
+                    order, frame_buf = self._pending_frame
                     self._pending_frame = None
+                    if order < self._last_popped_order:
+                        # Reassign seq if a higher-priority reliable message overtook this LCD frame.
+                        new_seq = self.next_seq()
+                        struct.pack_into(">I", frame_buf, 5, new_seq)
+                        self._emit_order += 1
+                        self._last_popped_order = self._emit_order
+                    elif order > self._last_popped_order:
+                        self._last_popped_order = order
+                    wire_bytes = frame_buf
                 elif self._writer_stop:
                     break
 
             if wire_bytes is not None:
                 try:
                     write_frame(self._out_stream, wire_bytes)
-                except OSError:
+                except (OSError, ValueError):
                     with self._out_cond:
                         self._pending_frame = None
                         self._writer_stop = True
@@ -151,7 +166,7 @@ class StdioTransport:
             with self._out_cond:
                 if (
                     self._writer_stop
-                    and (not self._writer_drain or (self._reliable_out.empty() and self._pending_frame is None))
+                    and (not self._writer_drain or (not self._reliable_out and self._pending_frame is None))
                 ):
                     break
 
@@ -173,18 +188,23 @@ class StdioTransport:
                 break
         return items
 
-    def _enqueue_reliable(self, wire_bytes: bytes) -> None:
+    def clear_pending_frame(self) -> None:
+        """Discard any unsent conflated LCD frame."""
         with self._out_cond:
-            if self._writer_stop:
-                return
-            self._reliable_out.put(wire_bytes)
-            self._out_cond.notify()
+            self._pending_frame = None
+
+    def _send_reliable(self, encoder: Callable[[int], bytes], *, seq: int | None = None) -> int:
+        with self._out_cond:
+            used_seq = self.next_seq() if seq is None else seq
+            wire = encoder(used_seq)
+            if not self._writer_stop:
+                self._emit_order += 1
+                self._reliable_out.append((self._emit_order, wire))
+                self._out_cond.notify()
+            return used_seq
 
     def send_control(self, kind: MsgKind, body: dict[str, Any], *, seq: int | None = None) -> int:
-        used_seq = self.next_seq() if seq is None else seq
-        wire = encode_control(kind, used_seq, body)
-        self._enqueue_reliable(wire)
-        return used_seq
+        return self._send_reliable(lambda s: encode_control(kind, s, body), seq=seq)
 
     def send_latest_frame(
         self,
@@ -197,25 +217,20 @@ class StdioTransport:
         fmt: int = PIXEL_FMT_RGB24,
     ) -> int:
         """Queue an LCD frame, replacing any unsent older frame for backpressure."""
-        used_seq = self.next_seq()
-        wire = encode_lcd_frame(used_seq, pixels, width=width, height=height, roi_x=roi_x, roi_y=roi_y, fmt=fmt)
         with self._out_cond:
+            used_seq = self.next_seq()
+            wire = encode_lcd_frame(used_seq, pixels, width=width, height=height, roi_x=roi_x, roi_y=roi_y, fmt=fmt)
             if not self._writer_stop:
-                self._pending_frame = wire
+                self._emit_order += 1
+                self._pending_frame = (self._emit_order, bytearray(wire))
                 self._out_cond.notify()
-        return used_seq
+            return used_seq
 
     def send_audio_load(self, audio_id: str, audio_bytes: bytes, *, fmt: int = 0) -> int:
-        used_seq = self.next_seq()
-        wire = encode_audio_load(used_seq, audio_id, audio_bytes, fmt=fmt)
-        self._enqueue_reliable(wire)
-        return used_seq
+        return self._send_reliable(lambda s: encode_audio_load(s, audio_id, audio_bytes, fmt=fmt))
 
     def send_screenshot_data(self, width: int, height: int, image_bytes: bytes, *, fmt: int) -> int:
-        used_seq = self.next_seq()
-        wire = encode_screenshot_data(used_seq, width, height, image_bytes, fmt=fmt)
-        self._enqueue_reliable(wire)
-        return used_seq
+        return self._send_reliable(lambda s: encode_screenshot_data(s, width, height, image_bytes, fmt=fmt))
 
     def close(self, *, drain: bool = True, timeout: float = 2.0) -> None:
         with self._close_lock:
@@ -225,8 +240,7 @@ class StdioTransport:
 
         with self._out_cond:
             self._writer_drain = drain
-            if not drain:
-                self._pending_frame = None
+            self._pending_frame = None
             self._writer_stop = True
             self._out_cond.notify_all()
 

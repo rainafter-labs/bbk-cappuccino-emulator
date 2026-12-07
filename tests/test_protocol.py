@@ -433,3 +433,445 @@ def test_cancellation_safety_during_active_io_shutdown_and_eof(tmp_path: Path) -
 
     _run_case(use_shutdown=True)
     _run_case(use_shutdown=False)
+
+
+def test_protocol_u16_dimension_bounds_raise_protocol_error() -> None:
+    with pytest.raises(ProtocolError):
+        encode_lcd_frame(1, b"\x00" * 3, width=70000, height=1)
+    with pytest.raises(ProtocolError):
+        encode_lcd_frame(1, b"\x00" * 3, width=1, height=70000)
+    with pytest.raises(ProtocolError):
+        encode_lcd_frame(1, b"\x00" * 3, width=1, height=1, roi_x=70000, roi_y=0)
+    with pytest.raises(ProtocolError):
+        encode_lcd_frame(1, b"\x00" * 3, width=1, height=1, roi_x=0, roi_y=70000)
+    with pytest.raises(ProtocolError):
+        encode_camera_frame(1, 70000, 1, b"\x00" * (70000 * 3))
+    with pytest.raises(ProtocolError):
+        encode_screenshot_data(1, 70000, 1, b"\x01", fmt=SCREENSHOT_FMT_PNG)
+
+
+def test_session_invalid_hello_with_none_or_non_string_versions() -> None:
+    for payload in (
+        {"min_version": None, "max_version": "1.0"},
+        {"min_version": "1.0", "max_version": None},
+        {"min_version": 1, "max_version": "1.0"},
+        {"min_version": "   ", "max_version": "1.0"},
+    ):
+        host_out, host_in, transport = _make_pipe_pair()
+        session = SidecarSession(transport)
+        rc_box: list[int] = []
+        th = threading.Thread(target=lambda: rc_box.append(session.run()), daemon=True)
+        th.start()
+        try:
+            host_out.write(encode_control(MsgKind.HELLO, 7, payload))
+            host_out.flush()
+            err_frame = read_frame(host_in)
+            assert err_frame is not None and err_frame.kind == MsgKind.ERROR
+            body = decode_control(err_frame)
+            assert body["code"] == "invalid_hello"
+            assert body["fatal"] is True
+            assert body["ref_seq"] == 7
+            th.join(timeout=3.0)
+            assert not th.is_alive()
+            assert rc_box == [2]
+        finally:
+            for s in (host_out, host_in):
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+
+def test_session_malformed_wire_frame_emits_protocol_error_and_nonzero_exit(tmp_path: Path) -> None:
+    # 1. Malformed wire frame before hello (oversized length header)
+    host_out, host_in, transport = _make_pipe_pair()
+    session = SidecarSession(transport)
+    rc_box: list[int] = []
+    th = threading.Thread(target=lambda: rc_box.append(session.run()), daemon=True)
+    th.start()
+    try:
+        host_out.write(struct.pack(">I", MAX_WIRE_LEN + 1) + b"\x00" * 8)
+        host_out.flush()
+        err_frame = read_frame(host_in)
+        assert err_frame is not None and err_frame.kind == MsgKind.ERROR
+        body = decode_control(err_frame)
+        assert body["code"] == "protocol_error"
+        assert body["fatal"] is True
+        th.join(timeout=3.0)
+        assert not th.is_alive()
+        assert rc_box == [2]
+    finally:
+        for s in (host_out, host_in):
+            try:
+                s.close()
+            except OSError:
+                pass
+
+    # 2. Malformed wire frame while booted/running (unknown MsgKind) closes machine & exits non-zero
+    fw_dir = tmp_path / "fw_malformed"
+    fw_dir.mkdir()
+    closed_events: list[bool] = []
+
+    class ClosingMachine:
+        def __init__(self, **_kwargs) -> None:
+            self.firmware_dir = fw_dir
+            self.syms = {"Boot": 0}
+            self.sd_disk = None
+            self.device_state = {"backlight": 1.0, "backlight_level": 5, "keypad_led": 0.0, "vibrator": False}
+            self.tdma_ticks = 0
+            self.total_steps = 0
+            self._rtos_started = False
+            self.lcd = SimpleNamespace(frame_count=0, framebuffer=bytearray(LCD_WIDTH * LCD_HEIGHT * 3))
+            self.keypad = SimpleNamespace(
+                press=lambda _c: True,
+                release=lambda _c: True,
+                release_all=lambda: None,
+            )
+            self.audio = SimpleNamespace(backend=None)
+            self.diag = SimpleNamespace(fatal_error=None)
+
+        @classmethod
+        def from_config(cls, config, **kwargs):
+            return cls(**kwargs)
+
+        def step_slice(self, count: int) -> tuple[bool, int]:
+            self.total_steps += count
+            time.sleep(0.001)
+            return True, count
+
+        def close(self) -> None:
+            closed_events.append(True)
+
+    host_out, host_in, transport = _make_pipe_pair()
+    session2 = SidecarSession(transport, machine_cls=ClosingMachine)  # type: ignore[arg-type]
+    rc_box2: list[int] = []
+    th2 = threading.Thread(target=lambda: rc_box2.append(session2.run()), daemon=True)
+    th2.start()
+    try:
+        host_out.write(encode_control(MsgKind.HELLO, 1, {"min_version": "1.0", "max_version": "1.0"}))
+        host_out.write(
+            encode_control(
+                MsgKind.BOOT,
+                2,
+                {"firmware_dir": str(fw_dir), "no_config": True, "no_sd": True, "audio_sink": "none"},
+            )
+        )
+        host_out.flush()
+
+        deadline = time.monotonic() + 5.0
+        saw_ready = False
+        while time.monotonic() < deadline:
+            fr = read_frame(host_in)
+            assert fr is not None
+            if fr.kind == MsgKind.READY:
+                saw_ready = True
+                break
+        assert saw_ready
+
+        # Send unknown wire frame kind 0x7E
+        host_out.write(struct.pack(">IBI", 5, 0x7E, 99))
+        host_out.flush()
+
+        saw_proto_err = False
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            fr = read_frame(host_in)
+            if fr is None:
+                break
+            if fr.kind == MsgKind.ERROR:
+                err_body = decode_control(fr)
+                if err_body.get("code") == "protocol_error":
+                    assert err_body["fatal"] is True
+                    saw_proto_err = True
+                    break
+        assert saw_proto_err
+        th2.join(timeout=5.0)
+        assert not th2.is_alive()
+        assert rc_box2 == [2]
+        assert closed_events == [True]
+    finally:
+        for s in (host_out, host_in):
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+def test_session_run_control_reset_stops_old_machine_and_routes_following_commands(tmp_path: Path) -> None:
+    fw_dir = tmp_path / "fw_reset"
+    fw_dir.mkdir()
+    counter = [0]
+    closed_ids: list[int] = []
+    key_calls: list[tuple[int, str, bool]] = []
+    use_after_close: list[str] = []
+
+    class ResettableMachine:
+        def __init__(self, *, on_frame=None, **_kwargs) -> None:
+            counter[0] += 1
+            self.instance_id = counter[0]
+            self.firmware_dir = fw_dir
+            self.syms = {"Boot": 0}
+            self.sd_disk = None
+            self.device_state = {"backlight": 1.0, "backlight_level": 5, "keypad_led": 0.0, "vibrator": False}
+            self.tdma_ticks = 0
+            self.total_steps = 0
+            self._rtos_started = False
+            self._closed = False
+            self._on_frame = on_frame
+            self.lcd = SimpleNamespace(frame_count=0, framebuffer=bytearray(LCD_WIDTH * LCD_HEIGHT * 3))
+            self.keypad = SimpleNamespace(
+                press=self._press,
+                release=self._release,
+                release_all=self._release_all,
+            )
+            self.audio = SimpleNamespace(backend=None)
+            self.diag = SimpleNamespace(fatal_error=None)
+
+        @classmethod
+        def from_config(cls, config, **kwargs):
+            return cls(**kwargs)
+
+        def _press(self, code: str) -> bool:
+            if self._closed:
+                use_after_close.append(f"press({self.instance_id},{code})")
+            key_calls.append((self.instance_id, code, True))
+            return True
+
+        def _release(self, code: str) -> bool:
+            if self._closed:
+                use_after_close.append(f"release({self.instance_id},{code})")
+            key_calls.append((self.instance_id, code, False))
+            return True
+
+        def _release_all(self) -> None:
+            if self._closed:
+                use_after_close.append(f"release_all({self.instance_id})")
+
+        def step_slice(self, count: int) -> tuple[bool, int]:
+            if self._closed:
+                use_after_close.append(f"step_slice({self.instance_id})")
+                return False, 0
+            self.total_steps += count
+            self.tdma_ticks += 1
+            self.lcd.frame_count += 1
+            if self._on_frame is not None:
+                self._on_frame(bytes(self.lcd.framebuffer))
+            time.sleep(0.001)
+            return True, count
+
+        def close(self) -> None:
+            if not self._closed:
+                self._closed = True
+                closed_ids.append(self.instance_id)
+
+    host_out, host_in, transport = _make_pipe_pair()
+    session = SidecarSession(transport, machine_cls=ResettableMachine)  # type: ignore[arg-type]
+    rc_box: list[int] = []
+    th = threading.Thread(target=lambda: rc_box.append(session.run()), daemon=True)
+    th.start()
+    try:
+        host_out.write(encode_control(MsgKind.HELLO, 1, {"min_version": "1.0", "max_version": "1.0"}))
+        host_out.write(
+            encode_control(
+                MsgKind.BOOT,
+                2,
+                {"firmware_dir": str(fw_dir), "no_config": True, "no_sd": True, "audio_sink": "none"},
+            )
+        )
+        host_out.flush()
+
+        # Wait until first machine is actively stepping and emitting frames
+        saw_first_frame = False
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            fr = read_frame(host_in)
+            assert fr is not None
+            if fr.kind == MsgKind.FRAME:
+                saw_first_frame = True
+                break
+        assert saw_first_frame
+
+        # Send reset immediately followed by key in the same batch; key must route to instance 2.
+        host_out.write(
+            encode_control(MsgKind.RUN_CONTROL, 3, {"op": "reset"})
+            + encode_control(MsgKind.KEY, 4, {"code": "OK", "down": True})
+        )
+        host_out.flush()
+
+        # Wait for second READY and second machine FRAME
+        ready_count = 0
+        saw_second_frame = False
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            fr = read_frame(host_in)
+            assert fr is not None
+            assert fr.kind != MsgKind.FATAL
+            if fr.kind == MsgKind.READY:
+                ready_count += 1
+            elif fr.kind == MsgKind.FRAME and ready_count >= 1:
+                saw_second_frame = True
+                break
+        assert ready_count == 1
+        assert saw_second_frame
+
+        host_out.write(encode_control(MsgKind.SHUTDOWN, 5, {}))
+        host_out.flush()
+        host_out.close()
+
+        tail_kinds: list[MsgKind] = []
+        saw_ack = False
+        while True:
+            fr = read_frame(host_in)
+            if fr is None:
+                break
+            if saw_ack:
+                tail_kinds.append(fr.kind)
+            if fr.kind == MsgKind.SHUTDOWN_ACK:
+                saw_ack = True
+
+        assert saw_ack
+        assert tail_kinds == [], f"Unexpected trailing frames after SHUTDOWN_ACK: {tail_kinds}"
+
+        th.join(timeout=5.0)
+        assert not th.is_alive()
+        assert rc_box == [0]
+        assert use_after_close == []
+        assert closed_ids == [1, 2]
+        assert (2, "OK", True) in key_calls
+        assert not any(inst == 1 for inst, _, _ in key_calls)
+    finally:
+        for s in (host_out, host_in):
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+def test_transport_concurrent_seq_monotonic_and_close_drops_pending_frame(monkeypatch) -> None:
+    # 1. Multi-threaded sends produce strictly monotonic seq numbers on the wire
+    _host_out, host_in, transport = _make_pipe_pair()
+    seqs: list[int] = []
+    reader_err: list[BaseException] = []
+
+    def _reader() -> None:
+        try:
+            while True:
+                fr = read_frame(host_in)
+                if fr is None:
+                    break
+                seqs.append(fr.seq)
+        except BaseException as exc:  # pragma: no cover - diagnostic capture
+            reader_err.append(exc)
+
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+    transport.start()
+    try:
+        _host_out.close()
+        pixels = b"\x11" * (LCD_WIDTH * LCD_HEIGHT * 3)
+        audio_id = hashlib.sha256(b"seq-test").hexdigest()
+
+        def _worker(worker_id: int) -> None:
+            for idx in range(25):
+                transport.send_control(MsgKind.PONG, {"w": worker_id, "i": idx})
+                if idx % 3 == 0:
+                    transport.send_latest_frame(pixels)
+                if idx % 5 == 0:
+                    transport.send_audio_load(audio_id, b"RIFF" + b"\x00" * 64)
+
+        threads = [threading.Thread(target=_worker, args=(w,)) for w in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+        transport.close(drain=True)
+        reader.join(timeout=5.0)
+
+        assert not reader_err
+        assert not reader.is_alive()
+        assert len(seqs) >= 100
+        assert all(seqs[i] < seqs[i + 1] for i in range(len(seqs) - 1))
+    finally:
+        try:
+            host_in.close()
+        except OSError:
+            pass
+
+    # 2. Pending LCD frame is discarded deterministically on close(drain=True) after SHUTDOWN_ACK
+    import mtk6235.server.transport as transport_mod
+
+    orig_write_frame = transport_mod.write_frame
+    writing_first = threading.Event()
+    allow_finish = threading.Event()
+    write_count = [0]
+
+    def _gated_write_frame(stream, wire_bytes) -> None:
+        write_count[0] += 1
+        if write_count[0] == 1:
+            writing_first.set()
+            assert allow_finish.wait(timeout=3.0)
+        orig_write_frame(stream, wire_bytes)
+
+    _host_out2, host_in2, transport2 = _make_pipe_pair()
+    with monkeypatch.context() as mp:
+        mp.setattr(transport_mod, "write_frame", _gated_write_frame)
+        transport2.start()
+        try:
+            _host_out2.close()
+            transport2.send_control(MsgKind.PONG, {"n": 1})
+            assert writing_first.wait(timeout=2.0)
+
+            pixels = b"\x22" * (LCD_WIDTH * LCD_HEIGHT * 3)
+            transport2.send_latest_frame(pixels)
+            transport2.send_control(MsgKind.SHUTDOWN_ACK, {"flushed": True})
+
+            close_th = threading.Thread(target=lambda: transport2.close(drain=True), daemon=True)
+            close_th.start()
+            deadline = time.monotonic() + 2.0
+            while not transport2._writer_stop and time.monotonic() < deadline:
+                time.sleep(0.002)
+            assert transport2._writer_stop
+            allow_finish.set()
+            close_th.join(timeout=3.0)
+            assert not close_th.is_alive()
+
+            emitted: list[MsgKind] = []
+            while True:
+                fr = read_frame(host_in2)
+                if fr is None:
+                    break
+                emitted.append(fr.kind)
+
+            assert emitted == [MsgKind.PONG, MsgKind.SHUTDOWN_ACK]
+        finally:
+            allow_finish.set()
+            try:
+                host_in2.close()
+            except OSError:
+                pass
+
+    # 3. clear_pending_frame() drops queued frame before SHUTDOWN_ACK even while running
+    _host_out3, host_in3, transport3 = _make_pipe_pair()
+    try:
+        _host_out3.close()
+        pixels = b"\x33" * (LCD_WIDTH * LCD_HEIGHT * 3)
+        with transport3._out_cond:
+            transport3.start()
+            transport3.send_latest_frame(pixels)
+            transport3.clear_pending_frame()
+            transport3.send_control(MsgKind.SHUTDOWN_ACK, {"flushed": True})
+        transport3.close(drain=True)
+
+        emitted3: list[MsgKind] = []
+        while True:
+            fr = read_frame(host_in3)
+            if fr is None:
+                break
+            emitted3.append(fr.kind)
+
+        assert emitted3 == [MsgKind.SHUTDOWN_ACK]
+    finally:
+        try:
+            host_in3.close()
+        except OSError:
+            pass
