@@ -1,0 +1,165 @@
+{
+  "protocol_version": "1.0",
+  "fixtures": [
+    {
+      "filename": "hello.bin",
+      "kind": 1,
+      "kind_name": "HELLO",
+      "seq": 1,
+      "size": 119,
+      "sha256": "1af25fcd0c9cae2bdbb479ecfcd45a753fd7b34a30aa7d8664dbd5dbbe6a7fdc"
+    },
+    {
+      "filename": "hello_ack.bin",
+      "kind": 129,
+      "kind_name": "HELLO_ACK",
+      "seq": 1,
+      "size": 147,
+      "sha256": "110c2b53823b0b30669435bbf569eefcaa5d9ea5484e54f6a4a403b7cb4a8198"
+    },
+    {
+      "filename": "boot.bin",
+      "kind": 2,
+      "kind_name": "BOOT",
+      "seq": 2,
+      "size": 117,
+      "sha256": "86c1b7f6308930a556e531832f7ad6e614f06cb3c45f818cbfe670e2f8c7485f"
+    },
+    {
+      "filename": "ready.bin",
+      "kind": 130,
+      "kind_name": "READY",
+      "seq": 2,
+      "size": 130,
+      "sha256": "c1278ef98a11eb7b04110f4c37345c96c6e82d45b411abdb176a3036847fef4b"
+    },
+    {
+      "filename": "key_down.bin",
+      "kind": 3,
+      "kind_name": "KEY",
+      "seq": 3,
+      "size": 24,
+      "sha256": "0539e05dd55097318795004fc31f9925bb32e20ba87df990a95f23b2f38bcf9d"
+    },
+    {
+      "filename": "key_release_all.bin",
+      "kind": 4,
+      "kind_name": "KEY_RELEASE_ALL",
+      "seq": 4,
+      "size": 10,
+      "sha256": "e6bee0acce0352a691fb93a0997e9ec8d8c013d90f78057cb6b046a8932ba202"
+    },
+    {
+      "filename": "run_control_speed.bin",
+      "kind": 5,
+      "kind_name": "RUN_CONTROL",
+      "seq": 5,
+      "size": 34,
+      "sha256": "635ba78737f02ad063dbb445a6e438cf045984494e8d854d16d77d6a5ec14c91"
+    },
+    {
+      "filename": "power_env.bin",
+      "kind": 8,
+      "kind_name": "POWER_ENV",
+      "seq": 6,
+      "size": 41,
+      "sha256": "47e51e17733c6b824982de6db742c67c05bd94ef190497b28b3848da8dab5852"
+    },
+    {
+      "filename": "device_state.bin",
+      "kind": 139,
+      "kind_name": "DEVICE_STATE",
+      "seq": 7,
+      "size": 76,
+      "sha256": "1a7800a370384643ba6fe3d6f5be1ff3beb889f1adbdf25f7df9e076104d74e3"
+    },
+    {
+      "filename": "camera_request.bin",
+      "kind": 137,
+      "kind_name": "CAMERA_REQUEST",
+      "seq": 8,
+      "size": 27,
+      "sha256": "111872ed78a47cf219c46e6f819b92e87b092c30319cd4e2c925b2db3c3afc46"
+    },
+    {
+      "filename": "camera_frame_rgb24.bin",
+      "kind": 7,
+      "kind_name": "CAMERA_FRAME",
+      "seq": 9,
+      "size": 57614,
+      "sha256": "46c875290bf6904a4dea490231bb65459b039b8c036b76256f3759de6a7b9fa2"
+    },
+    {
+      "filename": "frame_full_240x320_rgb24.bin",
+      "kind": 136,
+      "kind_name": "FRAME",
+      "seq": 10,
+      "size": 230418,
+      "sha256": "b34e9e00663f1d2a8357bc0f9c24a2a6452905868521be0dfee4516f4096c82d"
+    },
+    {
+      "filename": "audio_has.bin",
+      "kind": 144,
+      "kind_name": "AUDIO_HAS",
+      "seq": 11,
+      "size": 79,
+      "sha256": "4b7446d8550de40984ba7961b3356e84af71ddbb9323204e76561c4250a134a2"
+    },
+    {
+      "filename": "audio_load_wav.bin",
+      "kind": 145,
+      "kind_name": "AUDIO_LOAD",
+      "seq": 12,
+      "size": 10670,
+      "sha256": "023fb5477f211fbbe72a45bb26fe4966acda44c3b5461e317e8ac2ecac80c51a"
+    },
+    {
+      "filename": "audio_play.bin",
+      "kind": 146,
+      "kind_name": "AUDIO_PLAY",
+      "seq": 13,
+      "size": 117,
+      "sha256": "5f32959c00d4ac5366cd9ce5fd28019d8de4465c311aa88ee9314c678e04538c"
+    },
+    {
+      "filename": "audio_volume.bin",
+      "kind": 150,
+      "kind_name": "AUDIO_VOLUME",
+      "seq": 14,
+      "size": 30,
+      "sha256": "62f070117fe7c369edcd62cb045ecce7c09472cce02a5e0f59025186118868ec"
+    },
+    {
+      "filename": "audio_route.bin",
+      "kind": 151,
+      "kind_name": "AUDIO_ROUTE",
+      "seq": 15,
+      "size": 24,
+      "sha256": "be370896694c74f85ae0fa755d02899206ddc7662b2f8b7a2333d35e9d849cd4"
+    },
+    {
+      "filename": "error_not_booted.bin",
+      "kind": 133,
+      "kind_name": "ERROR",
+      "seq": 16,
+      "size": 86,
+      "sha256": "e3f4ac4245a85316cb3505c9628b961b679978a52f0cdafa2153cd658bba3da7"
+    },
+    {
+      "filename": "shutdown.bin",
+      "kind": 10,
+      "kind_name": "SHUTDOWN",
+      "seq": 17,
+      "size": 10,
+      "sha256": "a300ede884b1aa6ffe0e2971c2106cbe0e29490569cca3efe025108f70f56411"
+    },
+    {
+      "filename": "shutdown_ack.bin",
+      "kind": 142,
+      "kind_name": "SHUTDOWN_ACK",
+      "seq": 18,
+      "size": 19,
+      "sha256": "cec8f659c0d34f49a430b7c3db5bf186523ff55b85839085cdc572e8b35b74f7"
+    }
+  ]
+}
