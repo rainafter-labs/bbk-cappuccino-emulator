@@ -240,3 +240,102 @@ def test_null_and_pygame_sink_interface_contracts() -> None:
     pg_sink.set_channel_volume(0, 0.5)
     pg_sink.set_route("headset")
     pg_sink.shutdown()
+
+
+def test_pygame_sink_volume_transitions_and_zero_recovery(monkeypatch) -> None:
+    class _FakeSound:
+        def __init__(self, file=None) -> None:
+            self.file = file
+            self.volume = 1.0
+
+        def set_volume(self, vol: float) -> None:
+            self.volume = float(vol)
+
+    class _FakeChannel:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.volume = 1.0
+            self.sound: _FakeSound | None = None
+            self.loops = 0
+
+        def set_volume(self, vol: float) -> None:
+            self.volume = float(vol)
+
+        def play(self, snd: _FakeSound, loops: int = 0) -> None:
+            self.sound = snd
+            self.loops = loops
+
+        def pause(self) -> None:
+            pass
+
+        def unpause(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    class _FakeMixer:
+        def __init__(self) -> None:
+            self.channels = [_FakeChannel(i) for i in range(8)]
+            self.initialized = False
+
+        def get_init(self):
+            return (self.initialized and (SAMPLE_RATE, -16, 2)) or None
+
+        def init(self, **_kwargs) -> None:
+            self.initialized = True
+
+        def set_num_channels(self, _n: int) -> None:
+            pass
+
+        def Channel(self, idx: int) -> _FakeChannel:
+            return self.channels[idx]
+
+        def Sound(self, file=None) -> _FakeSound:
+            return _FakeSound(file=file)
+
+        def stop(self) -> None:
+            pass
+
+    class _FakePygame:
+        def __init__(self) -> None:
+            self.mixer = _FakeMixer()
+
+    fake_pygame = _FakePygame()
+    monkeypatch.setitem(sys.modules, "pygame", fake_pygame)
+
+    import mtk6235.hle.audio.sinks as sinks_mod
+
+    wav = _make_wav(440, 880, 30)
+    monkeypatch.setattr(sinks_mod, "decode_media_to_wav", lambda *_a, **_kw: wav)
+
+    sink = PygameSink(enabled=True, sample_rate=SAMPLE_RATE)
+
+    # 1. play_pcm + repeated volume steps + zero-to-nonzero recovery
+    sink.play_pcm(0, b"\x01\x02\x03\x04", volume=0.8)
+    ch0 = fake_pygame.mixer.channels[0]
+    assert ch0.sound is not None
+    assert ch0.sound.volume == pytest.approx(1.0)
+    assert ch0.volume == pytest.approx(0.8)
+
+    for target in (0.4, 0.2, 1.0, 0.0, 0.8):
+        sink.set_channel_volume(0, target)
+        assert ch0.sound.volume == pytest.approx(1.0)
+        assert ch0.sound.volume * ch0.volume == pytest.approx(target)
+
+    # 2. play_media_bytes_async preserves snd=1.0 and ch=target across updates
+    sink.play_media_bytes_async(1, b"fake-media", volume=0.6)
+    ch1 = fake_pygame.mixer.channels[1]
+    deadline = time.monotonic() + 2.0
+    while ch1.sound is None and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert ch1.sound is not None
+    assert ch1.sound.volume == pytest.approx(1.0)
+    assert ch1.volume == pytest.approx(0.6)
+
+    for target in (0.3, 0.0, 0.75):
+        sink.set_channel_volume(1, target)
+        assert ch1.sound.volume == pytest.approx(1.0)
+        assert ch1.sound.volume * ch1.volume == pytest.approx(target)
+
+    sink.shutdown()

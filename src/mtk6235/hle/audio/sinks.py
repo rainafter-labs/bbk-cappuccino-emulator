@@ -108,8 +108,8 @@ class PygameSink:
             snd = pygame.mixer.Sound(file=io.BytesIO(wav))
             vol = max(0.0, min(1.0, float(volume)))
             self._channel_volumes[channel_idx] = vol
-            snd.set_volume(vol)
-            ch.set_volume(1.0)
+            snd.set_volume(1.0)
+            ch.set_volume(vol)
             ch.play(snd, loops=loops)
 
     def play_media_bytes_async(
@@ -124,11 +124,13 @@ class PygameSink:
         loop: bool | None = None,
     ) -> None:
         effective_loops = (-1 if loop else 0) if loop is not None else loops
+        vol = max(0.0, min(1.0, float(volume)))
         with self._lock:
             if not self._ensure_mixer():
                 return
             gen = self._channel_gen.get(channel_idx, 0) + 1
             self._channel_gen[channel_idx] = gen
+            self._channel_volumes[channel_idx] = vol
 
         def _worker() -> None:
             wav = decode_media_to_wav(
@@ -151,10 +153,9 @@ class PygameSink:
                 import pygame
 
                 snd = pygame.mixer.Sound(file=io.BytesIO(wav))
-                vol = max(0.0, min(1.0, float(volume)))
-                self._channel_volumes[channel_idx] = vol
-                snd.set_volume(vol)
-                ch.set_volume(1.0)
+                effective_vol = self._channel_volumes.get(channel_idx, vol)
+                snd.set_volume(1.0)
+                ch.set_volume(effective_vol)
                 ch.play(snd, loops=effective_loops)
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -190,16 +191,11 @@ class PygameSink:
     def set_channel_volume(self, channel_idx: int, volume: float) -> None:
         vol = max(0.0, min(1.0, float(volume)))
         with self._lock:
-            prev = self._channel_volumes.get(channel_idx)
             self._channel_volumes[channel_idx] = vol
             ch = self._channels.get(channel_idx)
             if ch is not None and self._mixer_ready:
                 try:
-                    # Scale relative to Sound's initial volume if channel was playing, or set directly.
-                    if prev is not None and prev > 0.0:
-                        ch.set_volume(min(1.0, vol / prev))
-                    else:
-                        ch.set_volume(vol)
+                    ch.set_volume(vol)
                 except Exception:
                     pass
 
