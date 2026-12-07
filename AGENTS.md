@@ -8,13 +8,14 @@
 
 | 范围 / 模块 | 目录或文件入口 | 核心职责 |
 | --- | --- | --- |
-| **机器核心与调度** | [src/mtk6235/core/](src/mtk6235/core/) | `MT6235Machine` 内存映射、指令切片、IRQ 注入、TDMA 时钟、诊断与开机跳过 |
+| **机器核心与调度** | [src/mtk6235/core/](src/mtk6235/core/) | `MT6235Machine` 内存映射、指令切片、IRQ 注入、TDMA 时钟、`MachineRunner` 节拍调度、诊断与开机跳过 |
 | **配置加载与环境覆盖** | [src/mtk6235/config/](src/mtk6235/config/) | `EmulatorConfig` 结构、`emulator.toml` 解析与 `MTK6235_*` 路径覆盖 |
 | **固件与符号表** | [src/mtk6235/firmware/](src/mtk6235/firmware/) | `ROM`/`SECONDARY_ROM`/`DEMAND_PAGING_ROM0` 边界校验加载与 `.sym` 解析 |
 | **MMIO 总线与外设** | [src/mtk6235/mmio/](src/mtk6235/mmio/) | 64KB 页对齐 `MmioBus` 与 `cirq`、`timer`、`dsp_idma`、`lcd`、`keypad`、`sim`、`system` |
 | **HLE 框架与子系统** | [src/mtk6235/hle/](src/mtk6235/hle/) | `HookManager`、Boot MMU、`GuestIlmInjector`、`storage_fdm5`、`virtual_sim` 及 `audio/`、`camera/`、`network/` |
 | **虚拟存储与磁盘构建** | [src/mtk6235/storage/](src/mtk6235/storage/) | FAT16 镜像生成、虚拟 NAND/SD 块设备与出厂归档/资料包打包 |
-| **交互界面与键位** | [src/mtk6235/ui/](src/mtk6235/ui/) | Pygame/SDL2 240×320 缩放窗口、1.0x RTOS 节拍控制与键位映射 |
+| **交互界面与键位** | [src/mtk6235/ui/](src/mtk6235/ui/) | Pygame/SDL2 240×320 缩放窗口、事件处理与键位映射 |
+| **Sidecar 服务与协议** | [src/mtk6235/server/](src/mtk6235/server/) · [docs/protocol/](docs/protocol/) | stdio 二进制协议 v1、帧传输、桥接调度与离线 SD/固件工具子命令 |
 | **跨平台与兼容入口** | [src/mtk6235/platform.py](src/mtk6235/platform.py) · [src/mtk6235/cli.py](src/mtk6235/cli.py) · [run.py](run.py) | 外部二进制/SoundFont 探测、CLI 参数解析与 `mtk6235.{machine,symbols,diagnostics}` 向后兼容导出 |
 | **测试套件** | [tests/](tests/) · [tests/conftest.py](tests/conftest.py) | 纯单元测试与基于本地固件的启动/硬件/网络集成测试 |
 | **专项工作流 Skills** | [commit-message](.agents/skills/commit-message/SKILL.md) · [commit-message-groups](.agents/skills/commit-message-groups/SKILL.md) | 中文单条与分组提交信息生成与提交流程；`.claude/skills/` 通过相对软链接复用 |
@@ -93,6 +94,7 @@
 | `network` | `src/mtk6235/hle/network/` ABM/SOC 桥接、HTTPS 代理与页面转码 |
 | `sim` | `src/mtk6235/hle/virtual_sim.py` 与 `mmio/sim.py` 虚拟 SIM 卡与 GSM 模拟 |
 | `ui` | `src/mtk6235/ui/` SDL2/Pygame 窗口、渲染循环与键位映射 |
+| `server` | `src/mtk6235/server/`、`docs/protocol/` sidecar 二进制协议、传输层、桥接与离线工具 |
 | `cli` | `src/mtk6235/cli.py`、`__main__.py`、`run.py` 命令行与启动入口 |
 | `platform` | `src/mtk6235/platform.py` 跨平台工具探测与路径/子进程适配 |
 | `test` | `tests/` 测试用例与公共夹具 |
