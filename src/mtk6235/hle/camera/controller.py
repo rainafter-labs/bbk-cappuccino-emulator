@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import struct
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Callable
 
 from PIL import Image
 
@@ -63,6 +63,8 @@ class CameraController:
         camera_device: str | None = None,
         enable_camera: bool = True,
         config: CameraConfig | None = None,
+        source: Any | None = None,
+        on_camera_request: Callable[[bool, int, int], None] | None = None,
     ) -> None:
         cfg = config or CameraConfig()
         self.uc = uc
@@ -71,11 +73,17 @@ class CameraController:
         self.enabled = enable_camera
         self.jpeg_min_quality = cfg.jpeg_min_quality
         self.default_video_fps = cfg.default_video_fps
-        self.source = HostCameraSource(
-            camera_device,
-            width=cfg.source_width,
-            height=cfg.source_height,
-            ffmpeg_bin=cfg.ffmpeg_bin,
+        self._on_camera_request = on_camera_request
+        self._last_camera_request: tuple[bool, int, int] | None = None
+        self.source: Any = (
+            source
+            if source is not None
+            else HostCameraSource(
+                camera_device,
+                width=cfg.source_width,
+                height=cfg.source_height,
+                ffmpeg_bin=cfg.ffmpeg_bin,
+            )
         )
         self.powered = False
         self.preview_active = False
@@ -195,12 +203,24 @@ class CameraController:
             self._write_preview_frame(refresh_lcd=True)
         self._maybe_emit_video_frame(tdma_ticks)
 
+    def _notify_camera_request(self, active: bool, width: int = 0, height: int = 0) -> None:
+        state = (bool(active), max(0, int(width)) if active else 0, max(0, int(height)) if active else 0)
+        if hasattr(self.source, "notify_request"):
+            self.source.notify_request(state[0], state[1], state[2])
+            return
+        if state == self._last_camera_request:
+            return
+        self._last_camera_request = state
+        if self._on_camera_request is not None:
+            self._on_camera_request(state[0], state[1], state[2])
+
     def shutdown(self) -> None:
         self.preview_active = False
         self.video_preview_active = False
         self.video_recording = False
         self.video_paused = False
         self.powered = False
+        self._notify_camera_request(False, 0, 0)
         self.source.stop()
 
 
@@ -214,6 +234,8 @@ def install_camera_hooks(
     camera_device: str | None = None,
     enable_camera: bool = True,
     config: CameraConfig | None = None,
+    source: Any | None = None,
+    on_camera_request: Callable[[bool, int, int], None] | None = None,
 ) -> CameraController:
     """Install HLE hooks at MT6235 ISP/JPEG/MJPEG driver boundaries when camera is enabled."""
     ctrl = CameraController(
@@ -223,6 +245,8 @@ def install_camera_hooks(
         camera_device=camera_device,
         enable_camera=enable_camera,
         config=config,
+        source=source,
+        on_camera_request=on_camera_request,
     )
     if not enable_camera:
         return ctrl
@@ -244,6 +268,7 @@ def install_camera_hooks(
         ctrl.video_recording = False
         ctrl.video_paused = False
         ctrl.digital_zoom_factor = 10
+        ctrl._notify_camera_request(True, ctrl.target_w, ctrl.target_h)
         ctrl.source.ensure_started()
         return None
 
@@ -257,6 +282,7 @@ def install_camera_hooks(
         uc.mem_write(_MJPEG_ENCODE_ENABLE_ADDR, b"\x00")
         stage = _read_u32(_CAMERA_PROCESS_STAGE_ADDR)
         uc.mem_write(_CAMERA_PROCESS_STAGE_ADDR, struct.pack("<I", stage | 2))
+        ctrl._notify_camera_request(False, 0, 0)
         ctrl.source.stop()
         return None
 
@@ -275,6 +301,7 @@ def install_camera_hooks(
         ctrl.video_paused = False
         ctrl.preview_active = True
         ctrl._last_tick = 0
+        ctrl._notify_camera_request(True, ctrl.target_w, ctrl.target_h)
         ctrl.source.ensure_started()
         uc.mem_write(_ISP_IDLE_DONE_FLAG_ADDR, b"\x02")
         ctrl._write_preview_frame(refresh_lcd=lcd_update)
@@ -382,6 +409,7 @@ def install_camera_hooks(
 
         uc.mem_write(_ISP_IDLE_DONE_FLAG_ADDR, b"\x07")
         uc.mem_write(_MJPEG_ENCODE_ENABLE_ADDR, b"\x00")
+        ctrl._notify_camera_request(True, ctrl.target_w, ctrl.target_h)
         ctrl.source.ensure_started()
         ctrl._write_preview_frame(refresh_lcd=lcd_update)
         return 1

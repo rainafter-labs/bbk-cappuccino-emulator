@@ -255,9 +255,9 @@ class MT6235Machine:
             camera_device=cfg.camera.device,
             enable_camera=cfg.camera.enabled,
             config=cfg.camera,
+            source=camera_source,
+            on_camera_request=on_camera_request,
         )
-        if camera_source is not None:
-            self.camera.source = camera_source
         self.network: HostNetworkBridge = install_network_hooks(
             self.hooks,
             self.syms,

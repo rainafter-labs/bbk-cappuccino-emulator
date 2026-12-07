@@ -14,7 +14,7 @@ import threading
 import time
 from collections import deque
 
-from PIL import Image, ImageDraw
+from PIL import Image
 
 from ...platform import (
     WINDOWS_FFMPEG_DIRS,
@@ -24,7 +24,7 @@ from ...platform import (
     resolve_binary,
     subprocess_kwargs,
 )
-from .imaging import _crop_and_resize
+from .imaging import _crop_and_resize, generate_synthetic_image
 
 _VIDIOC_QUERYCAP = 0x80685600
 _V4L2_CAP_VIDEO_CAPTURE = 0x00000001
@@ -32,18 +32,6 @@ _V4L2_CAP_DEVICE_CAPS = 0x80000000
 
 _DEFAULT_SRC_WIDTH = 640
 _DEFAULT_SRC_HEIGHT = 480
-
-# SMPTE-style color bars for animated synthetic test pattern fallback
-_COLOR_BARS = (
-    (220, 220, 220),
-    (220, 220, 32),
-    (32, 220, 220),
-    (32, 200, 32),
-    (220, 32, 220),
-    (220, 32, 32),
-    (32, 64, 220),
-    (24, 24, 24),
-)
 
 
 def discover_v4l2_device(ffmpeg_bin: str = "ffmpeg") -> str | None:
@@ -480,23 +468,7 @@ class HostCameraSource:
 
     def _generate_synthetic_image(self) -> Image.Image:
         self._synth_seq += 1
-        seq = self._synth_seq
-        w, h = self.src_width, self.src_height
-        img = Image.new("RGB", (w, h), (16, 20, 28))
-        draw = ImageDraw.Draw(img)
-        bar_w = w // len(_COLOR_BARS)
-        for idx, color in enumerate(_COLOR_BARS):
-            x0 = idx * bar_w
-            x1 = w if idx == len(_COLOR_BARS) - 1 else (idx + 1) * bar_w
-            draw.rectangle([x0, 0, x1, int(h * 0.68)], fill=color)
-        draw.rectangle([0, int(h * 0.68), w, h], fill=(28, 36, 48))
-        cx = 80 + ((seq * 29) % max(1, w - 160))
-        cy = 120 + ((seq * 17) % max(1, h - 240))
-        draw.ellipse([cx - 38, cy - 38, cx + 38, cy + 38], outline=(255, 255, 255), fill=(40, 140, 255), width=4)
-        draw.rectangle([24, 24, w - 24, h - 24], outline=(255, 220, 60), width=3)
-        draw.line([(cx - 50, cy), (cx + 50, cy)], fill=(255, 255, 255), width=2)
-        draw.line([(cx, cy - 50), (cx, cy + 50)], fill=(255, 255, 255), width=2)
-        return img
+        return generate_synthetic_image(self.src_width, self.src_height, self._synth_seq)
 
     def capture_image(self, width: int, height: int) -> Image.Image:
         raw: bytes | None = None
