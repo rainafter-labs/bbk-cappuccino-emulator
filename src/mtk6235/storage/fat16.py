@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 import struct
 import unicodedata
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 SECTOR_SIZE = 512
 _IGNORED_HOST_NAMES = frozenset({"thumbs.db", "desktop.ini", "icon\r"})
@@ -303,59 +304,359 @@ def _parse_fat_dir(raw: bytes) -> list[tuple[str, str, int, int, int]]:
     return out
 
 
+def _read_disk_sectors(
+    disk: SectorReadable | bytes | bytearray | memoryview,
+    lba: int,
+    cnt: int,
+) -> bytes | None:
+    if hasattr(disk, "read_sectors"):
+        return disk.read_sectors(lba, cnt)  # type: ignore[union-attr]
+    start = lba * SECTOR_SIZE
+    end = start + cnt * SECTOR_SIZE
+    raw_buf = bytes(disk[start:end])  # type: ignore[index]
+    return raw_buf if len(raw_buf) == cnt * SECTOR_SIZE else None
+
+
+@dataclass(frozen=True)
+class Fat16Geometry:
+    """Resolved FAT16 partition offset and BPB layout metrics."""
+
+    part_lba: int
+    total_sectors: int
+    sectors_per_cluster: int
+    reserved_sectors: int
+    num_fats: int
+    fat_sectors: int
+    root_entries: int
+    fat_lba: int
+    root_lba: int
+    root_sectors: int
+    data_lba: int
+
+
+def _parse_bpb_geometry(
+    disk: SectorReadable | bytes | bytearray | memoryview,
+    part_lba: int,
+) -> Fat16Geometry | None:
+    bpb = _read_disk_sectors(disk, part_lba, 1)
+    if bpb is None or len(bpb) < 62:
+        return None
+    bps, spc, rsv, nfats, root_ents, tot16, _media, fat_secs = struct.unpack_from("<HBHBHHBH", bpb, 11)
+    tot32 = struct.unpack_from("<I", bpb, 32)[0]
+    total_sectors = tot16 if tot16 != 0 else tot32
+    if bps != SECTOR_SIZE or spc == 0 or rsv == 0 or nfats == 0 or fat_secs == 0 or root_ents == 0:
+        return None
+    if (spc & (spc - 1)) != 0 or total_sectors == 0:
+        return None
+    fat_lba = part_lba + rsv
+    root_lba = fat_lba + nfats * fat_secs
+    root_secs = (root_ents * 32 + bps - 1) // bps
+    data_lba = root_lba + root_secs
+    return Fat16Geometry(
+        part_lba=part_lba,
+        total_sectors=total_sectors,
+        sectors_per_cluster=spc,
+        reserved_sectors=rsv,
+        num_fats=nfats,
+        fat_sectors=fat_secs,
+        root_entries=root_ents,
+        fat_lba=fat_lba,
+        root_lba=root_lba,
+        root_sectors=root_secs,
+        data_lba=data_lba,
+    )
+
+
+def detect_fat16_geometry(
+    disk: SectorReadable | bytes | bytearray | memoryview,
+    *,
+    fallback_part_lba: int = 63,
+) -> Fat16Geometry:
+    """Detect FAT16 partition LBA from MBR (falling back to superfloppy or `fallback_part_lba`)."""
+    mbr = _read_disk_sectors(disk, 0, 1)
+    if mbr is None or len(mbr) < SECTOR_SIZE:
+        raise ValueError("Unable to read sector 0 / MBR from disk image")
+
+    candidates: list[int] = []
+    if mbr[510:512] == b"\x55\xAA":
+        part_type = mbr[0x1BE + 4]
+        part1_lba = struct.unpack_from("<I", mbr, 0x1BE + 8)[0]
+        if part_type != 0 and part1_lba > 0:
+            candidates.append(part1_lba)
+    if mbr[54:62].startswith(b"FAT16") or mbr[54:62].startswith(b"FAT"):
+        candidates.append(0)
+    if fallback_part_lba not in candidates:
+        candidates.append(fallback_part_lba)
+
+    for cand in candidates:
+        geom = _parse_bpb_geometry(disk, cand)
+        if geom is not None:
+            return geom
+    raise ValueError("No valid FAT16 BPB found in MBR partition 1 or fallback offset")
+
+
+def choose_fat16_spc(
+    total_sectors: int,
+    *,
+    part_lba: int = 63,
+    preferred: int | None = None,
+) -> int:
+    """Pick or validate a sectors_per_cluster value yielding a valid FAT16 cluster count."""
+    part_secs = total_sectors - part_lba
+    if part_secs <= 0:
+        raise ValueError(f"total_sectors ({total_sectors}) must exceed part_lba ({part_lba})")
+
+    def _is_valid_spc(spc: int) -> bool:
+        if spc not in (1, 2, 4, 8, 16, 32, 64):
+            return False
+        reserved = 4
+        root_secs = 32
+        data_approx = part_secs - reserved - root_secs
+        if data_approx <= 0:
+            return False
+        clusters_approx = data_approx // spc + 2
+        fat_secs = (clusters_approx * 2 + SECTOR_SIZE - 1) // SECTOR_SIZE
+        data_start = reserved + 2 * fat_secs + root_secs
+        if part_secs <= data_start:
+            return False
+        total_clusters = (part_secs - data_start) // spc
+        return 4085 <= total_clusters < 65525
+
+    if preferred is not None:
+        if not _is_valid_spc(preferred):
+            raise ValueError(
+                f"sectors_per_cluster={preferred} does not produce a valid FAT16 volume "
+                f"for {total_sectors} total sectors (part_lba={part_lba})"
+            )
+        return preferred
+
+    for cand in (16, 8, 4, 2, 1, 32, 64):
+        if _is_valid_spc(cand):
+            return cand
+    raise ValueError(f"No valid FAT16 sectors_per_cluster for {total_sectors} total sectors")
+
+
+def _validate_guest_entry_name(name: str) -> str:
+    if not name or name in (".", ".."):
+        raise ValueError(f"Illegal FAT entry name: {name!r}")
+    if any(ch in name for ch in ("/", "\\", "\x00", ":")):
+        raise ValueError(f"Path separator or invalid character in FAT entry name: {name!r}")
+    return name
+
+
+def _split_guest_rel_path(rel_path: str) -> list[str]:
+    text = rel_path.strip()
+    if not text:
+        return []
+    if text.startswith(("/", "\\")) or ":" in text or "\x00" in text:
+        raise ValueError(f"Absolute path or drive prefix is not allowed: {rel_path!r}")
+    parts: list[str] = []
+    for raw in text.replace("\\", "/").split("/"):
+        if not raw:
+            continue
+        if raw in (".", ".."):
+            raise ValueError(f"Relative path traversal segment {raw!r} is not allowed in {rel_path!r}")
+        parts.append(raw)
+    return parts
+
+
+class _Fat16Reader:
+    def __init__(
+        self,
+        disk: SectorReadable | bytes | bytearray | memoryview,
+        geom: Fat16Geometry,
+        fat16: tuple[int, ...],
+    ) -> None:
+        self.disk = disk
+        self.geom = geom
+        self.fat16 = fat16
+
+    @classmethod
+    def open(
+        cls,
+        disk: SectorReadable | bytes | bytearray | memoryview,
+        part_lba: int,
+    ) -> _Fat16Reader | None:
+        geom = _parse_bpb_geometry(disk, part_lba)
+        if geom is None:
+            return None
+        fat_raw = _read_disk_sectors(disk, geom.fat_lba, geom.fat_sectors)
+        if fat_raw is None:
+            return None
+        fat16 = struct.unpack(f"<{len(fat_raw) // 2}H", fat_raw)
+        return cls(disk, geom, fat16)
+
+    def read_chain(self, first_clus: int, limit_bytes: int | None = None) -> bytes:
+        buf = bytearray()
+        cur = first_clus
+        seen: set[int] = set()
+        max_clus = len(self.fat16)
+        while 2 <= cur < 0xFFF8 and cur < max_clus and cur not in seen:
+            seen.add(cur)
+            sec = _read_disk_sectors(
+                self.disk,
+                self.geom.data_lba + (cur - 2) * self.geom.sectors_per_cluster,
+                self.geom.sectors_per_cluster,
+            )
+            if sec is None:
+                break
+            buf.extend(sec)
+            if limit_bytes is not None and len(buf) >= limit_bytes:
+                return bytes(buf[:limit_bytes])
+            cur = self.fat16[cur]
+        return bytes(buf[:limit_bytes] if limit_bytes is not None else buf)
+
+    def read_root_raw(self) -> bytes | None:
+        return _read_disk_sectors(self.disk, self.geom.root_lba, self.geom.root_sectors)
+
+
+def list_fat16_entries(
+    disk: SectorReadable | bytes | bytearray | memoryview,
+    part_lba: int,
+    rel_dir: str = "",
+) -> list[dict[str, Any]]:
+    """List directory entries inside a FAT16 partition at `part_lba`."""
+    reader = _Fat16Reader.open(disk, part_lba)
+    if reader is None:
+        raise ValueError(f"Invalid FAT16 partition at LBA {part_lba}")
+    dir_bytes = reader.read_root_raw()
+    if dir_bytes is None:
+        raise ValueError("Failed to read FAT16 root directory")
+
+    parts = _split_guest_rel_path(rel_dir)
+    for part in parts:
+        needle = part.casefold()
+        matched_clus: int | None = None
+        for lfn, sfn, attr, clus, _size in _parse_fat_dir(dir_bytes):
+            if attr & 0x10 and lfn == sfn and sfn in (".", ".."):
+                continue
+            if lfn.casefold() == needle or sfn.casefold() == needle:
+                if not (attr & 0x10) or clus < 2:
+                    raise ValueError(f"Guest path segment {part!r} is not a directory")
+                matched_clus = clus
+                break
+        if matched_clus is None:
+            raise FileNotFoundError(f"Guest directory not found: {rel_dir!r}")
+        dir_bytes = reader.read_chain(matched_clus)
+
+    results: list[dict[str, Any]] = []
+    for lfn, sfn, attr, clus, size in _parse_fat_dir(dir_bytes):
+        if attr & 0x10 and lfn == sfn and sfn in (".", ".."):
+            continue
+        _validate_guest_entry_name(lfn)
+        results.append(
+            {
+                "name": lfn,
+                "sfn": sfn,
+                "is_dir": bool(attr & 0x10),
+                "size": size,
+                "first_cluster": clus,
+            }
+        )
+    return results
+
+
+def export_fat16_tree(
+    disk: SectorReadable | bytes | bytearray | memoryview,
+    part_lba: int,
+    out_dir: Path,
+    rel_path: str = "",
+) -> dict[str, int]:
+    """Export a directory tree or single file from FAT16 partition into `out_dir` safely."""
+    reader = _Fat16Reader.open(disk, part_lba)
+    if reader is None:
+        raise ValueError(f"Invalid FAT16 partition at LBA {part_lba}")
+    root_bytes = reader.read_root_raw()
+    if root_bytes is None:
+        raise ValueError("Failed to read FAT16 root directory")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_resolved = out_dir.resolve()
+    parts = _split_guest_rel_path(rel_path)
+
+    target_dir_bytes: bytes = root_bytes
+    single_file: tuple[str, int, int] | None = None
+    visited_dirs: set[int] = set()
+
+    for idx, part in enumerate(parts):
+        needle = part.casefold()
+        matched: tuple[str, int, int, int] | None = None
+        for lfn, sfn, attr, clus, size in _parse_fat_dir(target_dir_bytes):
+            if attr & 0x10 and lfn == sfn and sfn in (".", ".."):
+                continue
+            if lfn.casefold() == needle or sfn.casefold() == needle:
+                _validate_guest_entry_name(lfn)
+                matched = (lfn, attr, clus, size)
+                break
+        if matched is None:
+            raise FileNotFoundError(f"Guest path not found in FAT16 image: {rel_path!r}")
+        entry_name, attr, clus, size = matched
+        is_last = idx == len(parts) - 1
+        if attr & 0x10:
+            if clus < 2:
+                raise ValueError(f"Directory {entry_name!r} has invalid cluster {clus}")
+            if clus in visited_dirs:
+                raise ValueError(f"Cycle detected while traversing FAT16 directory cluster {clus}")
+            visited_dirs.add(clus)
+            target_dir_bytes = reader.read_chain(clus)
+        else:
+            if not is_last:
+                raise NotADirectoryError(f"Guest path segment {entry_name!r} is a file, not a directory")
+            single_file = (entry_name, clus, size)
+
+    if single_file is not None:
+        fname, clus, size = single_file
+        _validate_guest_entry_name(fname)
+        dst = out_dir / fname
+        if not dst.resolve().is_relative_to(out_resolved):
+            raise ValueError(f"Unsafe output path rejected: {dst}")
+        data = b"" if (size == 0 or clus < 2) else reader.read_chain(clus, size)
+        dst.write_bytes(data)
+        return {"files": 1, "dirs": 0, "bytes": len(data)}
+
+    stats = {"files": 0, "dirs": 0, "bytes": 0}
+
+    def _walk_dir(raw_dir: bytes, host_dir: Path) -> None:
+        host_dir.mkdir(parents=True, exist_ok=True)
+        for lfn, sfn, attr, clus, size in _parse_fat_dir(raw_dir):
+            if attr & 0x10 and lfn == sfn and sfn in (".", ".."):
+                continue
+            safe_name = _validate_guest_entry_name(lfn)
+            dst = host_dir / safe_name
+            if not dst.resolve().is_relative_to(out_resolved):
+                raise ValueError(f"Path traversal rejected while exporting {safe_name!r}")
+            if attr & 0x10:
+                stats["dirs"] += 1
+                if clus < 2:
+                    dst.mkdir(parents=True, exist_ok=True)
+                    continue
+                if clus in visited_dirs:
+                    raise ValueError(f"Cycle detected while exporting directory cluster {clus}")
+                visited_dirs.add(clus)
+                _walk_dir(reader.read_chain(clus), dst)
+            else:
+                data = b"" if (size == 0 or clus < 2) else reader.read_chain(clus, size)
+                dst.write_bytes(data)
+                stats["files"] += 1
+                stats["bytes"] += len(data)
+
+    _walk_dir(target_dir_bytes, out_dir)
+    return stats
+
+
 def read_fat16_file_from_disk(
     disk: SectorReadable | bytes | bytearray | memoryview,
     part_lba: int,
     rel_path: str,
 ) -> bytes | None:
     """Read a guest file by relative path from a FAT16 partition starting at `part_lba`."""
-
-    def _read_sec(lba: int, cnt: int) -> bytes | None:
-        if hasattr(disk, "read_sectors"):
-            return disk.read_sectors(lba, cnt)  # type: ignore[union-attr]
-        start = lba * SECTOR_SIZE
-        end = start + cnt * SECTOR_SIZE
-        raw_buf = bytes(disk[start:end])  # type: ignore[index]
-        return raw_buf if len(raw_buf) == cnt * SECTOR_SIZE else None
-
-    bpb = _read_sec(part_lba, 1)
-    if bpb is None or len(bpb) < 62:
+    reader = _Fat16Reader.open(disk, part_lba)
+    if reader is None:
         return None
-    bps, spc, rsv, nfats, root_ents, _, _, fat_secs = struct.unpack_from("<HBHBHHBH", bpb, 11)
-    if bps != SECTOR_SIZE or spc == 0 or fat_secs == 0:
-        return None
-
-    fat_lba = part_lba + rsv
-    root_lba = fat_lba + nfats * fat_secs
-    root_secs = (root_ents * 32 + bps - 1) // bps
-    data_lba = root_lba + root_secs
-
-    fat_raw = _read_sec(fat_lba, fat_secs)
-    if fat_raw is None:
-        return None
-    fat16 = struct.unpack(f"<{len(fat_raw) // 2}H", fat_raw)
-
-    def _read_chain(first_clus: int, limit_bytes: int | None = None) -> bytes:
-        buf = bytearray()
-        cur = first_clus
-        seen = 0
-        max_clus = len(fat16)
-        while 2 <= cur < 0xFFF8 and cur < max_clus and seen < max_clus:
-            sec = _read_sec(data_lba + (cur - 2) * spc, spc)
-            if sec is None:
-                break
-            buf.extend(sec)
-            if limit_bytes is not None and len(buf) >= limit_bytes:
-                return bytes(buf[:limit_bytes])
-            cur = fat16[cur]
-            seen += 1
-        return bytes(buf[:limit_bytes] if limit_bytes is not None else buf)
-
     parts = [p for p in rel_path.replace("\\", "/").split("/") if p]
     if not parts:
         return None
-
-    dir_bytes = _read_sec(root_lba, root_secs)
+    dir_bytes = reader.read_root_raw()
     if dir_bytes is None:
         return None
 
@@ -375,8 +676,8 @@ def read_fat16_file_from_disk(
                 return None
             if size == 0 or clus < 2:
                 return b""
-            return _read_chain(clus, size)
+            return reader.read_chain(clus, size)
         if not (attr & 0x10) or clus < 2:
             return None
-        dir_bytes = _read_chain(clus)
+        dir_bytes = reader.read_chain(clus)
     return None
