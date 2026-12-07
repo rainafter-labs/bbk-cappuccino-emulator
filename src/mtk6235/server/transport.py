@@ -39,6 +39,7 @@ class StdioTransport:
         self._seq_lock = threading.Lock()
 
         self._in_queue: queue.Queue[Frame | None] = queue.Queue()
+        self._fast_handlers: dict[MsgKind, Any] = {}
         self._eof_event = threading.Event()
         self._closed = False
         self._close_lock = threading.Lock()
@@ -90,12 +91,26 @@ class StdioTransport:
                 self._seq = 1
             return self._seq
 
+    def set_fast_handler(self, kind: MsgKind, cb: Any | None) -> None:
+        """Register or clear a reader-thread fast handler for a message kind."""
+        if cb is None:
+            self._fast_handlers.pop(kind, None)
+        else:
+            self._fast_handlers[kind] = cb
+
     def _reader_loop(self) -> None:
         try:
             while not self._closed:
                 frame = read_frame(self._in_stream)
                 if frame is None:
                     break
+                handler = self._fast_handlers.get(frame.kind)
+                if handler is not None:
+                    try:
+                        handler(frame)
+                    except Exception:
+                        pass
+                    continue
                 self._in_queue.put(frame)
         except (OSError, ValueError, ProtocolError) as exc:
             self._read_error = exc
