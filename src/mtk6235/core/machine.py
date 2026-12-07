@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 import ctypes
 from pathlib import Path
-from typing import Callable, Self
+from typing import Any, Callable, Self
 
 from unicorn import UC_ARCH_ARM, UC_MODE_ARM, UC_PROT_ALL, Uc, UcError
 from unicorn.arm_const import (
@@ -89,6 +89,11 @@ class MT6235Machine:
         trace_mmio: bool = False,
         dump_fb: str | Path | None = None,
         on_frame: Callable[[bytes], None] | None = None,
+        on_milestone: Callable[[str, int], None] | None = None,
+        on_device_state: Callable[[dict[str, object]], None] | None = None,
+        audio_sink: Any | None = None,
+        camera_source: Any | None = None,
+        on_camera_request: Callable[[bool, int, int], None] | None = None,
     ) -> None:
         using_config = isinstance(firmware_dir, EmulatorConfig) or config is not None
         if isinstance(firmware_dir, EmulatorConfig):
@@ -125,6 +130,17 @@ class MT6235Machine:
         self._closed = False
         self._dump_fb = cfg.runtime.dump_fb_dir if using_config else (dump_fb or cfg.runtime.dump_fb_dir)
         self._on_frame = on_frame
+        self._on_milestone = on_milestone
+        self._on_device_state = on_device_state
+        self._on_camera_request = on_camera_request
+        self.device_state: dict[str, object] = {
+            "backlight": 0.0,
+            "backlight_level": 0,
+            "keypad_led": 0.0,
+            "vibrator": False,
+        }
+        self._charger_connected = False
+        self._headset_connected = False
 
         loaded_fw = load_firmware_images(cfg.firmware)
         self.firmware_dir = loaded_fw.firmware_dir
@@ -229,6 +245,8 @@ class MT6235Machine:
             config=cfg.audio,
             get_ticks=lambda: self.tdma_ticks,
         )
+        if audio_sink is not None:
+            self.audio.backend = audio_sink
         self.camera: CameraController = install_camera_hooks(
             self.hooks,
             self.syms,
@@ -239,6 +257,8 @@ class MT6235Machine:
             enable_camera=cfg.camera.enabled,
             config=cfg.camera,
         )
+        if camera_source is not None:
+            self.camera.source = camera_source
         self.network: HostNetworkBridge = install_network_hooks(
             self.hooks,
             self.syms,
@@ -252,6 +272,7 @@ class MT6235Machine:
         self.milestones_hit: list[str] = []
         self._itcm_milestones: list[tuple[str, int, bool]] = []
         self._install_milestones()
+        self._install_device_state_hooks()
 
     @classmethod
     def from_config(
@@ -259,9 +280,22 @@ class MT6235Machine:
         config: EmulatorConfig,
         *,
         on_frame: Callable[[bytes], None] | None = None,
+        on_milestone: Callable[[str, int], None] | None = None,
+        on_device_state: Callable[[dict[str, object]], None] | None = None,
+        audio_sink: Any | None = None,
+        camera_source: Any | None = None,
+        on_camera_request: Callable[[bool, int, int], None] | None = None,
     ) -> MT6235Machine:
         """Instantiate an MT6235Machine directly from an EmulatorConfig."""
-        return cls(config=config, on_frame=on_frame)
+        return cls(
+            config=config,
+            on_frame=on_frame,
+            on_milestone=on_milestone,
+            on_device_state=on_device_state,
+            audio_sink=audio_sink,
+            camera_source=camera_source,
+            on_camera_request=on_camera_request,
+        )
 
     def close(self) -> None:
         """Idempotently shut down background HLE resources and flush virtual disks."""
@@ -308,8 +342,14 @@ class MT6235Machine:
         return None
 
     def _register_devices(self) -> None:
+        self.auxadc: Any = None
+        self.pmu: Any = None
         for base, size, dev in create_system_devices():
             self.apb_bus.register(base, size, dev)
+            if getattr(dev, "name", None) == "AUXADC":
+                self.auxadc = dev
+            elif getattr(dev, "name", None) == "PMU":
+                self.pmu = dev
         self.cirq = CirqDevice()
         self.rtc = RtcDevice()
         self.gpt = GptDevice(cirq=self.cirq)
@@ -338,6 +378,48 @@ class MT6235Machine:
     def _record_milestone(self, name: str, addr: int) -> None:
         self.milestones_hit.append(name)
         print(f"[MILESTONE] {name} @ 0x{addr:08x}")
+        if self._on_milestone is not None:
+            self._on_milestone(name, addr)
+
+    def _update_device_state(self, dev_type: int, level: int) -> None:
+        changed = False
+        if dev_type == 0:
+            lvl = max(0, int(level))
+            norm = round(min(1.0, lvl / 5.0), 4)
+            if self.device_state["backlight"] != norm or self.device_state["backlight_level"] != lvl:
+                self.device_state["backlight"] = norm
+                self.device_state["backlight_level"] = lvl
+                changed = True
+        elif dev_type == 5:
+            lvl = max(0, int(level))
+            norm = round(min(1.0, lvl / 5.0), 4)
+            if self.device_state["keypad_led"] != norm:
+                self.device_state["keypad_led"] = norm
+                changed = True
+        elif dev_type == 6:
+            vib = bool(level)
+            if self.device_state["vibrator"] != vib:
+                self.device_state["vibrator"] = vib
+                changed = True
+        if changed and self._on_device_state is not None:
+            self._on_device_state(dict(self.device_state))
+
+    def _install_device_state_hooks(self) -> None:
+        sym = self.syms.get_symbol("custom_cfg_gpio_set_level")
+        if sym is None or self.hooks.is_handled(sym.addr):
+            return
+
+        def _on_gpio_set_level(uc: Uc, _addr: int) -> None:
+            dev_type, level, *_ = self.hooks.read_args4(uc)
+            self._update_device_state(dev_type, level)
+
+        self.hooks.register(
+            "custom_cfg_gpio_set_level",
+            sym.addr,
+            _on_gpio_set_level,
+            thumb=(sym.kind == "T"),
+            passthrough=True,
+        )
 
     def _register_milestone_trap(self, name: str, addr: int, is_thumb: bool) -> None:
         def _on_hit(_uc: Uc, a: int, nm: str = name) -> None:

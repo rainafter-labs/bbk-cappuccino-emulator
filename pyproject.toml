@@ -27,6 +27,7 @@ pythonpath = ["src", "."]
 
 [project.scripts]
 mtk6235 = "mtk6235.cli:main"
+mtk6235-sidecar = "mtk6235.server.__main__:main"
 
 [tool.uv.build-backend]
 module-name = "mtk6235"
