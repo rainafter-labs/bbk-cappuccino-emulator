@@ -244,9 +244,8 @@ class MT6235Machine:
             enable_audio=effective_audio,
             config=cfg.audio,
             get_ticks=lambda: self.tdma_ticks,
+            sink=audio_sink,
         )
-        if audio_sink is not None:
-            self.audio.backend = audio_sink
         self.camera: CameraController = install_camera_hooks(
             self.hooks,
             self.syms,

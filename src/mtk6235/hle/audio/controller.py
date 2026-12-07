@@ -12,6 +12,7 @@ from ...config.schema import AudioConfig
 from ...symbols import SymbolTable
 from ..hooks import HookManager
 from .backend import HostAudioBackend
+from .sinks import AudioSink
 from .synth import synthesize_dual_tone, synthesize_tone_sequence
 
 _CH_KEYTONE = 0
@@ -54,16 +55,21 @@ class AudioController:
         enable_audio: bool = False,
         config: AudioConfig | None = None,
         get_ticks: Callable[[], int] | None = None,
+        sink: AudioSink | None = None,
     ) -> None:
         cfg = config or AudioConfig()
         self._read_guest_file = read_guest_file
         self._get_ticks = get_ticks
-        self.backend = HostAudioBackend(
-            enabled=enable_audio,
-            sample_rate=cfg.sample_rate,
-            soundfont_path=cfg.soundfont_path,
-            ffmpeg_bin=cfg.ffmpeg_bin,
-            fluidsynth_bin=cfg.fluidsynth_bin,
+        self.backend: AudioSink = (
+            sink
+            if sink is not None
+            else HostAudioBackend(
+                enabled=enable_audio,
+                sample_rate=cfg.sample_rate,
+                soundfont_path=cfg.soundfont_path,
+                ffmpeg_bin=cfg.ffmpeg_bin,
+                fluidsynth_bin=cfg.fluidsynth_bin,
+            )
         )
         self.keytone_volume = cfg.keytone_volume
         self.tone_volume = cfg.tone_volume
@@ -294,6 +300,14 @@ class AudioController:
         self.events.append("SND_Stop")
         self.backend.stop_channel(_CH_SND)
 
+    def set_channel_volume(self, channel_idx: int, volume: float) -> None:
+        """Adjust active output volume for an audio channel."""
+        self.backend.set_channel_volume(channel_idx, volume)
+
+    def set_route(self, route: str) -> None:
+        """Switch audio output route (`speaker`, `earpiece`, or `headset`)."""
+        self.backend.set_route(route)
+
     def shutdown(self) -> None:
         self.backend.shutdown()
 
@@ -356,6 +370,7 @@ def install_audio_hooks(
     enable_audio: bool = False,
     config: AudioConfig | None = None,
     get_ticks: Callable[[], int] | None = None,
+    sink: AudioSink | None = None,
 ) -> AudioController:
     """Install HLE KeyTone/Tone traps and passthrough media/MMA/video audio observers."""
     ctrl = AudioController(
@@ -363,6 +378,7 @@ def install_audio_hooks(
         enable_audio=enable_audio,
         config=config,
         get_ticks=get_ticks,
+        sink=sink,
     )
 
     def _reg_hle(name: str, cb) -> None:
@@ -388,11 +404,13 @@ def install_audio_hooks(
     def _kt_set_vol(uc: Uc, _a: int) -> None:
         vol, *_ = hooks.read_args4(uc)
         ctrl.keytone_volume = min(1.0, max(0.05, ((vol >> 4) & 0xF) / 15.0 or 0.45))
+        ctrl.set_channel_volume(_CH_KEYTONE, ctrl.keytone_volume)
 
     def _kt_set_amp(uc: Uc, _a: int) -> None:
         amp, *_ = hooks.read_args4(uc)
         if amp > 0:
             ctrl.keytone_volume = min(1.0, max(0.05, (amp & 0xFFFF) / 32768.0))
+            ctrl.set_channel_volume(_CH_KEYTONE, ctrl.keytone_volume)
 
     _reg_hle("KT_SetOutputVolume", _kt_set_vol)
     _reg_hle("KT_SetAmplitude", _kt_set_amp)
@@ -404,6 +422,7 @@ def install_audio_hooks(
     def _tone_set_vol(uc: Uc, _a: int) -> None:
         vol, *_ = hooks.read_args4(uc)
         ctrl.tone_volume = min(1.0, max(0.05, ((vol >> 4) & 0xF) / 15.0 or 0.55))
+        ctrl.set_channel_volume(_CH_TONE, ctrl.tone_volume)
 
     _reg_hle("TONE_SetOutputVolume", _tone_set_vol)
 
