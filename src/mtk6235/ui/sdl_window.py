@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import time
 from typing import TYPE_CHECKING, Any, Callable
 
 import pygame
 
-from ..machine import TDMA_TICK_SECONDS
+from ..core.runner import MachineRunner
 from ..mmio.lcd import LCD_HEIGHT, LCD_WIDTH
 from ..platform import is_macos
 
@@ -149,17 +148,11 @@ def run_sdl_loop(
     running = True
     exit_code = 0
     last_frame_count = -1
-    wall_anchor: float | None = None
-    tick_anchor = 0
-    last_stat_wall = time.monotonic()
-    last_stat_ticks = machine.tdma_ticks
-    last_stat_frames = machine.lcd.frame_count
-    slice_size = max(1, int(getattr(getattr(getattr(machine, "config", None), "runtime", None), "slice_size", 250_000)))
+    runner = MachineRunner(machine, throttle=throttle, on_step=on_step)
     pressed_keys: set[str] = set()
 
     try:
         while running:
-            frame_start = time.monotonic()
             had_key_event = False
             for ev in pygame.event.get():
                 should_quit, ev_key = process_sdl_event(ev, machine.keypad, pressed_keys)
@@ -172,39 +165,10 @@ def run_sdl_loop(
             if not running:
                 break
 
-            # Reserve up to ~14ms per 60 Hz frame for emulation; pace RTOS to 1.0x real-time.
-            deadline = frame_start + 0.014
-            if not throttle or not machine._rtos_started:
-                while running and time.monotonic() < deadline:
-                    ok, _ = machine.step_slice(slice_size)
-                    if on_step is not None:
-                        on_step()
-                    if not ok:
-                        exit_code = 1
-                        running = False
-                        break
-            else:
-                if wall_anchor is None:
-                    wall_anchor = frame_start
-                    tick_anchor = machine.tdma_ticks
-                target_ticks = tick_anchor + int((frame_start - wall_anchor) / TDMA_TICK_SECONDS)
-                if target_ticks - machine.tdma_ticks > 22:  # Cap backlog (~100ms) after heavy work
-                    wall_anchor = frame_start
-                    tick_anchor = machine.tdma_ticks
-                    target_ticks = tick_anchor + 4
-                while (
-                    running
-                    and (machine.tdma_ticks < target_ticks or had_key_event)
-                    and time.monotonic() < deadline
-                ):
-                    had_key_event = False
-                    ok, _ = machine.step_slice(slice_size)
-                    if on_step is not None:
-                        on_step()
-                    if not ok:
-                        exit_code = 1
-                        running = False
-                        break
+            if not runner.run_frame(had_key_event=had_key_event):
+                exit_code = runner.exit_code
+                running = False
+                break
 
             if machine.lcd.frame_count != last_frame_count:
                 last_frame_count = machine.lcd.frame_count
@@ -215,15 +179,9 @@ def run_sdl_loop(
                     screen.blit(scaled_surf, (0, 0))
                 pygame.display.flip()
 
-            now = time.monotonic()
-            dt = now - last_stat_wall
-            if dt >= 1.0:
-                speed = ((machine.tdma_ticks - last_stat_ticks) * TDMA_TICK_SECONDS) / dt
-                fps = (machine.lcd.frame_count - last_stat_frames) / dt
-                pygame.display.set_caption(f"{title} | {speed:.2f}x | {fps:.0f} FPS")
-                last_stat_wall = now
-                last_stat_ticks = machine.tdma_ticks
-                last_stat_frames = machine.lcd.frame_count
+            stats = runner.sample_stats(1.0)
+            if stats is not None:
+                pygame.display.set_caption(f"{title} | {stats.speed:.2f}x | {stats.fps:.0f} FPS")
 
             clock.tick(60)
     except KeyboardInterrupt:

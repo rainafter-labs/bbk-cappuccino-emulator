@@ -37,13 +37,13 @@ from ..storage.disks import VirtualBlockDisk, VirtualNandDisk
 from ..storage.fat16 import read_fat16_file_from_disk
 from ..storage.images import build_nand_fat_image, build_sd_fat_image
 from .diagnostics import Diagnostics, format_regs
+from .runner import TDMA_TICK_SECONDS
 
 RAM_32MB = 32 * 1024 * 1024
 SECONDARY_ROM_OFFSET = 0x0051BB44
 DEMAND_PAGING_BASE = 0xF2000000
 DEMAND_PAGING_SIZE = 32 * 1024 * 1024
 CTIRQ1_STEP_INTERVAL = 500_000
-TDMA_TICK_SECONDS = 0.0046153846  # ~4.615ms GSM TDMA frame
 IRQ_VECTOR_ADDR = 0x00000018
 
 _MILESTONE_NAMES = [
