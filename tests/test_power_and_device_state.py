@@ -170,7 +170,111 @@ def test_sidecar_power_env_updates_auxadc_pmu_and_audio_route(tmp_path: Path) ->
                 routes.append(decode_control(fr)["route"])
         assert routes == ["headset", "speaker"]
 
-        host_out.write(encode_control(MsgKind.SHUTDOWN, 5, {}))
+        # Also verify boolean battery_pct is rejected explicitly rather than treated as int
+        host_out.write(encode_control(MsgKind.POWER_ENV, 5, {"battery_pct": True}))
+        host_out.flush()
+        err_body: dict[str, Any] | None = None
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            fr = read_frame(host_in)
+            assert fr is not None
+            if fr.kind == MsgKind.ERROR:
+                err_body = decode_control(fr)
+                break
+        assert err_body is not None and err_body["code"] == "invalid_power_env"
+        assert err_body["ref_seq"] == 5
+
+        host_out.write(encode_control(MsgKind.SHUTDOWN, 6, {}))
+        host_out.flush()
+        th.join(timeout=5.0)
+        assert rc_box == [0]
+    finally:
+        for s in (host_out, host_in):
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+def test_sidecar_device_state_initial_and_dynamic_events(tmp_path: Path) -> None:
+    fw_dir = tmp_path / "fw"
+    fw_dir.mkdir()
+    h2s_r, h2s_w = os.pipe()
+    s2h_r, s2h_w = os.pipe()
+    transport = StdioTransport(os.fdopen(h2s_r, "rb", buffering=0), os.fdopen(s2h_w, "wb", buffering=0))
+    host_out = os.fdopen(h2s_w, "wb", buffering=0)
+    host_in = os.fdopen(s2h_r, "rb", buffering=0)
+
+    class FakeDeviceStateMachine:
+        def __init__(self, *, on_device_state=None, **_kwargs) -> None:
+            self.firmware_dir = fw_dir
+            self.syms = {"Boot": 0}
+            self.sd_disk = None
+            self._on_device_state = on_device_state
+            self.device_state = {"backlight": 0.0, "backlight_level": 0, "keypad_led": 0.0, "vibrator": False}
+            self.tdma_ticks = 0
+            self.total_steps = 0
+            self._rtos_started = True
+            self.lcd = SimpleNamespace(frame_count=0, framebuffer=bytearray(LCD_WIDTH * LCD_HEIGHT * 3))
+            self.keypad = SimpleNamespace(press=lambda _c: True, release=lambda _c: True, release_all=lambda: None)
+            self.audio = SimpleNamespace(backend=None)
+            self.diag = SimpleNamespace(fatal_error=None)
+            self._step_idx = 0
+
+        @classmethod
+        def from_config(cls, config, **kwargs):
+            return cls(**kwargs)
+
+        def step_slice(self, count: int) -> tuple[bool, int]:
+            self.total_steps += count
+            self.tdma_ticks += 1
+            self._step_idx += 1
+            if self._step_idx == 2:
+                MT6235Machine._update_device_state(self, 0, 3)  # backlight 0.6
+            elif self._step_idx == 3:
+                MT6235Machine._update_device_state(self, 5, 5)  # keypad_led 1.0
+            elif self._step_idx == 4:
+                MT6235Machine._update_device_state(self, 6, 1)  # vibrator True
+            elif self._step_idx == 5:
+                MT6235Machine._update_device_state(self, 6, 0)  # vibrator False
+            time.sleep(0.002)
+            return True, count
+
+        def close(self) -> None:
+            pass
+
+    session = SidecarSession(transport, machine_cls=FakeDeviceStateMachine)  # type: ignore[arg-type]
+    rc_box: list[int] = []
+    th = threading.Thread(target=lambda: rc_box.append(session.run()), daemon=True)
+    th.start()
+    try:
+        host_out.write(encode_control(MsgKind.HELLO, 1, {"min_version": "1.0", "max_version": "1.0"}))
+        host_out.write(
+            encode_control(
+                MsgKind.BOOT,
+                2,
+                {"firmware_dir": str(fw_dir), "no_config": True, "no_sd": True, "audio_sink": "none"},
+            )
+        )
+        host_out.flush()
+
+        observed_states: list[dict[str, object]] = []
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and len(observed_states) < 5:
+            fr = read_frame(host_in)
+            assert fr is not None
+            if fr.kind == MsgKind.DEVICE_STATE:
+                observed_states.append(decode_control(fr))
+
+        assert observed_states == [
+            {"backlight": 0.0, "backlight_level": 0, "keypad_led": 0.0, "vibrator": False},
+            {"backlight": 0.6, "backlight_level": 3, "keypad_led": 0.0, "vibrator": False},
+            {"backlight": 0.6, "backlight_level": 3, "keypad_led": 1.0, "vibrator": False},
+            {"backlight": 0.6, "backlight_level": 3, "keypad_led": 1.0, "vibrator": True},
+            {"backlight": 0.6, "backlight_level": 3, "keypad_led": 1.0, "vibrator": False},
+        ]
+
+        host_out.write(encode_control(MsgKind.SHUTDOWN, 3, {}))
         host_out.flush()
         th.join(timeout=5.0)
         assert rc_box == [0]

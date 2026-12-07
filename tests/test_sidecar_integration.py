@@ -120,13 +120,24 @@ def test_sidecar_subprocess_stdio_boot_frame_key_screenshot_shutdown(
         proc.stdin.write(encode_control(MsgKind.RUN_CONTROL, 9, {"op": "resume"}))
         proc.stdin.flush()
 
-        shot_frame, _ = _read_until(proc.stdout, lambda f: f.kind == MsgKind.SCREENSHOT_DATA, timeout_s=20.0)
+        shot_frame, post_frames = _read_until(proc.stdout, lambda f: f.kind == MsgKind.SCREENSHOT_DATA, timeout_s=20.0)
         shot = decode_screenshot_data(shot_frame)
         assert shot.fmt == SCREENSHOT_FMT_PNG
         assert shot.width == LCD_WIDTH
         assert shot.height == LCD_HEIGHT
         img = Image.open(io.BytesIO(shot.data))
         assert img.size == (LCD_WIDTH, LCD_HEIGHT)
+
+        # Verify E9: device_state events emitted over stdio with positive backlight
+        device_states = [
+            decode_control(f)
+            for f in (*pre_frames, *post_frames)
+            if f.kind == MsgKind.DEVICE_STATE
+        ]
+        assert device_states, "Expected at least one DEVICE_STATE event during boot"
+        assert any(float(s["backlight"]) > 0.0 for s in device_states), (
+            f"Expected positive backlight DEVICE_STATE event, got {device_states}"
+        )
 
         # 5. Graceful shutdown + disk flush confirmation
         proc.stdin.write(encode_control(MsgKind.SHUTDOWN, 10, {}))
