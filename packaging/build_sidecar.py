@@ -225,7 +225,7 @@ def write_sha256sums(files: Sequence[Path], out_path: Path) -> Path:
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         lines.append(f"{digest}  {path.name}\n")
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text("".join(lines), encoding="utf-8")
+    out_path.write_bytes("".join(lines).encode("utf-8"))
     return out_path
 
 
@@ -347,8 +347,8 @@ def build_sidecar(
             git_sha=get_git_sha(),
         )
         manifest_text = json.dumps(manifest, indent=2) + "\n"
-        (bundle_dir / "sidecar.json").write_text(manifest_text, encoding="utf-8")
-        manifest_out.write_text(manifest_text, encoding="utf-8")
+        (bundle_dir / "sidecar.json").write_bytes(manifest_text.encode("utf-8"))
+        manifest_out.write_bytes(manifest_text.encode("utf-8"))
 
         violations = audit_bundle_dir(bundle_dir)
         if violations:

@@ -104,7 +104,9 @@ def test_pack_tar_zst_and_sha256sums_roundtrip(tmp_path: Path) -> None:
     sums = tmp_path / "out" / "SHA256SUMS"
     write_sha256sums([archive], sums)
     expected_digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    assert sums.read_text(encoding="utf-8") == f"{expected_digest}  {archive.name}\n"
+    raw_sums = sums.read_bytes()
+    assert b"\r" not in raw_sums
+    assert raw_sums == f"{expected_digest}  {archive.name}\n".encode("utf-8")
 
     # Decompress archive and verify layout matches root_name/...
     unpacked_tar = tmp_path / "unpacked.tar"
