@@ -131,6 +131,14 @@ def test_release_workflow_matrix_and_gates() -> None:
     assert "SHA256SUMS" in wf_text
     assert "MTK6235_FIRMWARE_DIR: /nonexistent" in wf_text
     assert "unsigned" in wf_text.lower()
+    assert "macos-14" not in wf_text
+    assert "macos-15" in wf_text
+    assert "actions/checkout@v7" in wf_text
+    assert "actions/upload-artifact@v7" in wf_text
+    assert "actions/download-artifact@v8" in wf_text
+    assert "astral-sh/setup-uv@v10.4.2" in wf_text
+    assert "softprops/action-gh-release@v3" in wf_text
+    assert "shell: bash" in wf_text
 
     # Ensure GPL-2.0-only exclusion of PyAV is encoded in sidecar.spec
     assert '"av"' in spec_text or "'av'" in spec_text
