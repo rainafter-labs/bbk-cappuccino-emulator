@@ -322,6 +322,44 @@ class MT6235Machine:
     def virtual_time_s(self) -> float:
         return self.tdma_ticks * TDMA_TICK_SECONDS
 
+    def set_power_env(
+        self,
+        *,
+        battery_pct: int | None = None,
+        charger: bool | None = None,
+        headset: bool | None = None,
+    ) -> None:
+        """Update simulated battery percentage, charger detection/VCHARGER, and headset audio route."""
+        if battery_pct is not None and self.auxadc is not None:
+            self.auxadc.set_battery_percent(battery_pct)
+
+        if charger is not None:
+            connected = bool(charger)
+            changed = connected != self._charger_connected
+            self._charger_connected = connected
+            if self.auxadc is not None:
+                self.auxadc.set_charger_connected(connected)
+            if self.pmu is not None:
+                self.pmu.set_charger_detected(connected)
+            if changed and self._rtos_started and self.syms.get_symbol("bmt_set_chr_status") is not None:
+                try:
+                    # Match bmt_set_chr_status @ 0x001bac2c state flags before notifying MOD_BMT.
+                    self.uc.mem_write(0xF14755D4, b"\x01" if connected else b"\x00")
+                    pending_flag = self.uc.mem_read(0xF14755D5, 1)[0]
+                    if pending_flag == 0:
+                        self.uc.mem_write(0xF14755D5, b"\x01")
+                        self.ilm_injector.enqueue(58, 47, 122, 0x1EBB)
+                except UcError:
+                    pass
+
+        if headset is not None:
+            hs = bool(headset)
+            if hs != self._headset_connected:
+                self._headset_connected = hs
+                backend = getattr(self.audio, "backend", None)
+                if backend is not None and hasattr(backend, "set_route"):
+                    backend.set_route("headset" if hs else "speaker")
+
     def read_guest_file(self, guest_path: str) -> bytes | None:
         """Read a guest file by MTK drive path (`C:\\...`, `D:\\...`, `E:\\...`) from virtual disks."""
         cleaned = guest_path.strip().replace("/", "\\")

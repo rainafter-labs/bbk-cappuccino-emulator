@@ -525,7 +525,7 @@ class SidecarSession:
             battery_pct = body.get("battery_pct")
             charger = body.get("charger")
             headset = body.get("headset")
-            if battery_pct is not None and not isinstance(battery_pct, int):
+            if battery_pct is not None and (isinstance(battery_pct, bool) or not isinstance(battery_pct, int)):
                 self._send_error("invalid_power_env", "battery_pct must be int", ref_seq=frame.seq)
                 return False
             if charger is not None and not isinstance(charger, bool):

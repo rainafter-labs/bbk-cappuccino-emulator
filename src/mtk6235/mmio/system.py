@@ -67,7 +67,12 @@ class NfiDevice(RegBankDevice):
 
 
 class AuxAdcDevice(RegBankDevice):
-    """MT6235B AUXADC (0x82050000): reports healthy ~4.0V VBAT and room temp so BMT boots normally."""
+    """MT6235B AUXADC (0x82050000): reports VBAT (ch5), VISENSE (ch4), and VCHARGER (ch6)."""
+
+    VBAT_ADC_MIN = 0x026E  # ~3.40 V (0%)
+    VBAT_ADC_MAX = 0x02F5  # ~4.15 V (100%); 80% -> 0x02DA (~4.0 V)
+    VCHARGER_UNPLUGGED = 0x0000
+    VCHARGER_PLUGGED = 0x01C0  # ~5.0 V charger present
 
     def __init__(self) -> None:
         super().__init__(
@@ -80,14 +85,62 @@ class AuxAdcDevice(RegBankDevice):
                 0x001C: 0x0200,  # ch 3 (ACCID)
                 0x0020: 0x02DA,  # ch 4 (VISENSE)
                 0x0024: 0x02DA,  # ch 5 (VBAT ~4.0V)
-                0x0028: 0x0000,  # ch 6 (VCHARGER unplugged)
+                0x0028: self.VCHARGER_UNPLUGGED,  # ch 6 (VCHARGER unplugged)
             },
         )
+        self._battery_pct = 80
+        self._charger_connected = False
+
+    @property
+    def battery_pct(self) -> int:
+        return self._battery_pct
+
+    @property
+    def charger_connected(self) -> bool:
+        return self._charger_connected
+
+    def set_battery_percent(self, pct: int) -> int:
+        """Clamp percentage to [0, 100] and update AUXADC ch5 (VBAT) and ch4 (VISENSE)."""
+        clamped = max(0, min(100, int(pct)))
+        self._battery_pct = clamped
+        adc = self.VBAT_ADC_MIN + round((clamped / 100.0) * (self.VBAT_ADC_MAX - self.VBAT_ADC_MIN))
+        self._regs[0x0024] = adc
+        self._regs[0x0020] = adc
+        return adc
+
+    def set_charger_connected(self, connected: bool) -> None:
+        """Update AUXADC ch6 (VCHARGER) voltage reading."""
+        self._charger_connected = bool(connected)
+        self._regs[0x0028] = self.VCHARGER_PLUGGED if self._charger_connected else self.VCHARGER_UNPLUGGED
 
     def read(self, offset: int, size: int) -> int:
         if (offset & ~3) in (0x0000, 0x000C):  # AUXADC_CON0 / AUXADC_CON3: conversion done
             return 0
         return super().read(offset, size)
+
+
+class PmuDevice(RegBankDevice):
+    """MT6235B PMU (0x83010000): exposes charger detection bit (CHRDET) at +0x0814 bit 11."""
+
+    CHR_DET_REG = 0x0814
+    CHR_DET_BIT = 0x0800
+
+    def __init__(self) -> None:
+        super().__init__("PMU", defaults={self.CHR_DET_REG: 0x0000})
+        self._charger_detected = False
+
+    @property
+    def charger_detected(self) -> bool:
+        return self._charger_detected
+
+    def set_charger_detected(self, connected: bool) -> None:
+        """Set or clear CHRDET status bit read by firmware `pmu_is_chr_det`."""
+        self._charger_detected = bool(connected)
+        cur = self._regs.get(self.CHR_DET_REG, 0)
+        if self._charger_detected:
+            self._regs[self.CHR_DET_REG] = cur | self.CHR_DET_BIT
+        else:
+            self._regs[self.CHR_DET_REG] = cur & ~self.CHR_DET_BIT
 
 
 def create_system_devices() -> list[tuple[int, int, RegBankDevice]]:
@@ -107,6 +160,7 @@ def create_system_devices() -> list[tuple[int, int, RegBankDevice]]:
     sej = SejDevice()
     nfi = NfiDevice()
     auxadc = AuxAdcDevice()
+    pmu = PmuDevice()
     return [
         (0x80000000, 0x10000, efuse),
         (0x80010000, 0x10000, confg),
@@ -114,4 +168,5 @@ def create_system_devices() -> list[tuple[int, int, RegBankDevice]]:
         (0x810D0000, 0x10000, sej),
         (0x81120000, 0x10000, nfi),
         (0x82050000, 0x10000, auxadc),
+        (0x83010000, 0x10000, pmu),
     ]
