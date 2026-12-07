@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .code-review-graph/
+build/
 dist/
 *.egg-info/
 emulator.toml

@@ -1,0 +1,156 @@
+name: Release Sidecar
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional override package version (defaults to tag without leading 'v' or pyproject.toml)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Pure Unit Test Gate
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python & uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync frozen dependencies (no firmware)
+        run: uv sync --frozen
+
+      - name: Run pure unit test suite without local firmware
+        env:
+          MTK6235_FIRMWARE_DIR: /nonexistent
+        run: |
+          uv run --frozen pytest \
+            tests/test_config.py \
+            tests/test_firmware_loader.py \
+            tests/test_cross_platform.py \
+            tests/test_storage.py \
+            tests/test_runner.py \
+            tests/test_protocol.py \
+            tests/test_audio_sinks.py \
+            tests/test_audio_pyav.py \
+            tests/test_camera_external.py \
+            tests/test_power_and_device_state.py \
+            tests/test_server_tools.py \
+            tests/test_packaging.py \
+            -k "not test_build_nand_fat_image_and_virtual_disk and not real_firmware" \
+            -v
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+          - target: aarch64-apple-darwin
+            os: macos-14
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python & uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync frozen packaging environment
+        run: uv sync --frozen --extra packaging
+
+      - name: Install zstd (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zstd
+
+      - name: Install zstd (macOS)
+        if: runner.os == 'macOS'
+        run: brew install zstd
+
+      - name: Install zstd (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install zstandard -y --no-progress
+
+      - name: Determine release version
+        id: meta
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            ver="${{ github.event.inputs.version }}"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF_NAME#v}"
+          else
+            ver="$(uv run --frozen --no-sync python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")"
+          fi
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+
+      - name: Build, audit, smoke-test & pack sidecar
+        run: |
+          uv run --frozen --extra packaging python packaging/build_sidecar.py \
+            --version "${{ steps.meta.outputs.version }}" \
+            --target-triple "${{ matrix.target }}" \
+            --dist-dir dist
+
+      - name: Upload sidecar bundle artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sidecar-${{ matrix.target }}
+          path: |
+            dist/mtk6235-sidecar-*.tar.zst
+            dist/*.sidecar.json
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Merge SHA256SUMS & stage release assets
+        run: |
+          mkdir -p release
+          find artifacts -name 'mtk6235-sidecar-*.tar.zst' -exec mv {} release/ \;
+          cat artifacts/sidecar-*/SHA256SUMS | sort -k2 > release/SHA256SUMS
+          ls -la release/
+          cat release/SHA256SUMS
+
+      - name: Publish unsigned upstream release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/*.tar.zst
+            release/SHA256SUMS
+          body: |
+            MT6235 sidecar binaries for `mtk6235-emu` (`protocol_version = 1.0`).
+            Note: upstream sidecar archives are unsigned; desktop packaging performs code signing and notarization.
