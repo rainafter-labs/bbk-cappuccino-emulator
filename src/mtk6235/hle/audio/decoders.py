@@ -8,6 +8,7 @@ import threading
 import wave
 from collections import OrderedDict
 from pathlib import Path
+from typing import Any
 
 from ...platform import (
     WINDOWS_FFMPEG_DIRS,
@@ -111,6 +112,149 @@ def _slice_pcm_wav(
         return None
 
 
+_INCOMPATIBLE_LICENSE_MARKERS = (
+    "gplv3",
+    "lgplv3",
+    "version 3",
+    "--enable-version3",
+    "nonfree",
+    "--enable-nonfree",
+)
+
+
+def probe_pyav_license() -> dict[str, Any]:
+    """Inspect installed PyAV/FFmpeg build licenses for GPL-2.0-only compatibility."""
+    try:
+        import av  # type: ignore[import-not-found]
+    except ImportError:
+        return {
+            "installed": False,
+            "gpl2_only_compatible": True,
+            "av_version": None,
+            "libraries": {},
+            "incompatible_libraries": [],
+            "reason": "PyAV not installed",
+        }
+
+    licenses: dict[str, str] = {}
+    configs: dict[str, str] = {}
+
+    raw_meta = getattr(getattr(av, "_core", None), "library_meta", None)
+    if raw_meta is None:
+        raw_meta = getattr(av, "library_meta", None)
+
+    if isinstance(raw_meta, dict):
+        for lib_name, meta_entry in raw_meta.items():
+            if isinstance(meta_entry, dict):
+                lic = meta_entry.get("license")
+                cfg = meta_entry.get("configuration")
+                if lic is not None:
+                    licenses[str(lib_name)] = str(lic)
+                if cfg is not None:
+                    configs[str(lib_name)] = str(cfg)
+
+    if not licenses and not configs:
+        licenses = {str(k): str(v) for k, v in (getattr(av, "library_licenses", None) or {}).items()}
+        configs = {str(k): str(v) for k, v in (getattr(av, "library_configurations", None) or {}).items()}
+
+    if not licenses and not configs:
+        return {
+            "installed": True,
+            "gpl2_only_compatible": False,
+            "av_version": getattr(av, "__version__", None),
+            "libraries": {},
+            "incompatible_libraries": ["unknown"],
+            "reason": (
+                "Unable to inspect PyAV FFmpeg build licenses/configuration; "
+                "refusing default bundling (fail-closed for GPL-2.0-only)"
+            ),
+        }
+
+    incompatible: list[str] = []
+    for lib_name in sorted(set(licenses.keys()) | set(configs.keys())):
+        combined = f"{licenses.get(lib_name, '')} {configs.get(lib_name, '')}".lower()
+        if any(marker in combined for marker in _INCOMPATIBLE_LICENSE_MARKERS):
+            incompatible.append(lib_name)
+
+    compatible = len(incompatible) == 0
+    return {
+        "installed": True,
+        "gpl2_only_compatible": compatible,
+        "av_version": getattr(av, "__version__", None),
+        "libraries": licenses,
+        "incompatible_libraries": incompatible,
+        "reason": (
+            "Compatible with GPL-2.0-only"
+            if compatible
+            else "PyAV FFmpeg build contains GPLv3/LGPLv3/nonfree terms incompatible with GPL-2.0-only; keep excluded from default sidecar artifacts"
+        ),
+    }
+
+
+def _decode_pyav_to_wav(
+    raw_bytes: bytes,
+    *,
+    start_ms: int = 0,
+    end_ms: int = 0,
+    sample_rate: int = SAMPLE_RATE,
+) -> bytes | None:
+    """Decode compressed audio bytes via optional PyAV into stereo 16-bit PCM WAV."""
+    try:
+        import av  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+
+    pcm_chunks: list[bytes] = []
+    try:
+        with av.open(io.BytesIO(raw_bytes)) as container:
+            audio_streams = getattr(container.streams, "audio", None)
+            if not audio_streams:
+                return None
+            stream = audio_streams[0]
+            resampler = av.AudioResampler(format="s16", layout="stereo", rate=sample_rate)
+
+            def _collect(resampled: Any) -> None:
+                if resampled is None:
+                    return
+                frames = resampled if isinstance(resampled, (list, tuple)) else [resampled]
+                for rf in frames:
+                    samples = int(getattr(rf, "samples", 0))
+                    if samples <= 0:
+                        continue
+                    need = samples * 4
+                    plane_bytes = bytes(rf.planes[0])
+                    pcm_chunks.append(plane_bytes[:need])
+
+            for frame in container.decode(stream):
+                _collect(resampler.resample(frame))
+            _collect(resampler.resample(None))
+    except Exception:
+        return None
+
+    pcm = b"".join(pcm_chunks)
+    total_frames = len(pcm) // 4
+    if total_frames <= 0:
+        return None
+
+    start_frame = min(total_frames, max(0, int(round(start_ms * sample_rate / 1000.0))))
+    if end_ms > start_ms:
+        end_frame = min(total_frames, max(start_frame, int(round(end_ms * sample_rate / 1000.0))))
+    else:
+        end_frame = total_frames
+
+    sliced = pcm[start_frame * 4 : end_frame * 4]
+    if not sliced:
+        return None
+
+    out_buf = io.BytesIO()
+    with wave.open(out_buf, "wb") as out_wf:
+        out_wf.setnchannels(2)
+        out_wf.setsampwidth(2)
+        out_wf.setframerate(sample_rate)
+        out_wf.writeframes(sliced)
+    return out_buf.getvalue()
+
+
 def _decode_ffmpeg_to_wav(
     raw_bytes: bytes,
     *,
@@ -180,6 +324,13 @@ def decode_media_to_wav(
                 sample_rate=sample_rate,
             )
             if wav is None:
+                wav = _decode_pyav_to_wav(
+                    raw_bytes,
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    sample_rate=sample_rate,
+                )
+            if wav is None:
                 wav = _decode_ffmpeg_to_wav(
                     raw_bytes,
                     start_ms=start_ms,
@@ -197,13 +348,20 @@ def decode_media_to_wav(
     elif b"BEGIN:IMELODY" in raw_bytes[:64].upper():
         wav = synthesize_imelody_to_wav(raw_bytes, sample_rate=sample_rate)
     else:
-        wav = _decode_ffmpeg_to_wav(
+        wav = _decode_pyav_to_wav(
             raw_bytes,
             start_ms=start_ms,
             end_ms=end_ms,
             sample_rate=sample_rate,
-            ffmpeg_bin=ffmpeg_bin,
         )
+        if wav is None:
+            wav = _decode_ffmpeg_to_wav(
+                raw_bytes,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                sample_rate=sample_rate,
+                ffmpeg_bin=ffmpeg_bin,
+            )
 
     if wav is not None:
         with _wav_cache_lock:
