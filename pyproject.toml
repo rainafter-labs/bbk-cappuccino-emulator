@@ -1,6 +1,6 @@
 [project]
 name = "mtk6235-emu"
-version = "0.2.0"
+version = "0.2.1"
 description = "Unicorn ARM926 emulator for BBK i518B (MT6235B / MAUI)"
 authors = [
     { name = "IceTeacher", email = "Ice.Teacher@Outlook.com" }
