@@ -153,5 +153,8 @@ jobs:
             release/*.tar.zst
             release/SHA256SUMS
           body: |
-            MT6235 sidecar binaries for `mtk6235-emu` (`protocol_version = 1.0`).
-            Note: upstream sidecar archives are unsigned; desktop packaging performs code signing and notarization.
+            `mtk6235-emu` 的 MT6235 **Sidecar（无头后端核心）** 预编译产物（`protocol_version = 1.0`）。
+
+            > **重要声明**：本发布包仅为供桌面端外壳程序通过标准输入输出协议调用的 **Sidecar 组件**，**并非可直接打开使用的完整模拟器**（不包含图形界面，也不包含任何固件 ROM、字库或用户数据镜像）。
+
+            注意：上游发布的 Sidecar 归档包均为未签名产物；由下游桌面端在应用打包阶段统一完成代码签名与公证（notarization）。
