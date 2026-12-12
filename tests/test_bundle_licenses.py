@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 import hashlib
+import tarfile
 import sys
 from pathlib import Path
 
@@ -45,3 +46,12 @@ def test_native_version_uses_library_contents(tmp_path):
     path = tmp_path / "libfluidsynth-abc.so.3.5.6"
     path.write_bytes(b"2.5.7\x00")
     assert "fluidsynth" in notices.native_sources([path])
+
+
+def test_source_archive_includes_rebuild_inputs_without_local_files(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    notices.archive_source(root, tmp_path / "source.tar.gz", "HEAD")
+    with tarfile.open(tmp_path / "source.tar.gz") as archive:
+        names = set(archive.getnames())
+        assert {".gitignore", "uv.lock", "packaging/sidecar.spec", "packaging/bundle_licenses.py"} <= names
+        assert not any(p.startswith(("data/", "firmware/")) or p == "emulator.toml" for p in names)

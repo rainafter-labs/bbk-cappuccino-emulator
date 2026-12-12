@@ -107,6 +107,16 @@ def verify_bundle(bundle: Path) -> None:
             raise ValueError(f"Sidecar 缺少 {file}")
 
 
+SOURCE_INPUTS = ["src", "packaging", "pyproject.toml", "uv.lock", ".python-version", ".gitignore",
+                 "emulator.example.toml", "run.py", "LICENSE", "docs/protocol", "tests/fixtures/protocol"]
+
+
+def archive_source(root: Path, output: Path, commit: str) -> None:
+    # 从提交对象取构建输入。保留忽略规则，避免重建时把字节码当作未提交的构建输入。
+    subprocess.run(["git", "archive", "--format=tar.gz", "-o", str(output),
+                    commit, "--", *SOURCE_INPUTS], cwd=root, check=True)
+
+
 def write_bundle(root: Path, bundle: Path, commit: str) -> None:
     shutil.copyfile(root / "LICENSE", bundle / "LICENSE")
     licenses = bundle / "LICENSES"
@@ -129,13 +139,9 @@ def write_bundle(root: Path, bundle: Path, commit: str) -> None:
             url = f"https://raw.githubusercontent.com/libxmp/libxmp/libxmp-{version}/docs/COPYING"
             copy_source(url, pins[version], licenses / f"libxmp-{version}.txt")
             lines.append(f"- libxmp {version}（见 LICENSES/libxmp-{version}.txt）")
-    # 仅从提交对象取构建输入，不遍历工作区或打包用户固件。
-    inputs = ["src", "packaging", "pyproject.toml", "uv.lock", ".python-version",
-              "emulator.example.toml", "run.py", "LICENSE", "docs/protocol", "tests/fixtures/protocol"]
-    if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all", "--", *inputs], cwd=root):
+    if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all", "--", *SOURCE_INPUTS], cwd=root):
         raise ValueError("Sidecar 构建输入有未提交修改，无法生成同版本源码")
-    subprocess.run(["git", "archive", "--format=tar.gz", "-o", str(sources / "emulator.tar.gz"),
-                    commit, "--", *inputs], cwd=root, check=True)
+    archive_source(root, sources / "emulator.tar.gz", commit)
     lock = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8"))
     for name, members in (
         ("unicorn", {"src/qemu/COPYING", "src/qemu/COPYING.LIB", "src/qemu/LICENSE"}),
