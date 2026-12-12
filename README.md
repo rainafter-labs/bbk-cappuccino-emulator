@@ -321,6 +321,8 @@ uv run pytest -v
 
 ## 开源许可证
 
+从本仓库构建 Sidecar 时请使用干净的 Git 检出目录、uv 管理的 Python 及 zstd。打包工具从 `uv.lock` 和原生依赖版本表获取源码并核对 SHA-256，可用 `BBK_SOURCE_CACHE` 指向已下载的同名源码包目录。归档内的 `SOURCE.md`、`SOURCES/`、`THIRD-PARTY-NOTICES.md` 和 `LICENSES/` 应随二进制一起分发。
+
 Copyright (C) 2026 IceTeacher
 
 本项目源代码基于 **[GNU General Public License v2.0（GPL-2.0-only）](LICENSE)** 开源发布。

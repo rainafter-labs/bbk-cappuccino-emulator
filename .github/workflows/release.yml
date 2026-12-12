@@ -47,6 +47,7 @@ jobs:
             tests/test_power_and_device_state.py \
             tests/test_server_tools.py \
             tests/test_packaging.py \
+            tests/test_bundle_licenses.py \
             -k "not test_build_nand_fat_image_and_virtual_disk and not real_firmware" \
             -v
 
@@ -162,6 +163,8 @@ jobs:
             release/*.tar.zst
             release/SHA256SUMS
           body: |
+            每个归档内的 `SOURCE.md` 说明构建方式，`SOURCES/` 提供对应源码与校验值，`THIRD-PARTY-NOTICES.md` 和 `LICENSES/` 提供第三方声明。
+
             `mtk6235-emu` 的 MT6235 **Sidecar（无头后端核心）** 预编译产物（`protocol_version = 1.0`）。
 
             > **重要声明**：本发布包仅为供桌面端外壳程序通过标准输入输出协议调用的 **Sidecar 组件**，**并非可直接打开使用的完整模拟器**（不包含图形界面，也不包含任何固件 ROM、字库或用户数据镜像）。

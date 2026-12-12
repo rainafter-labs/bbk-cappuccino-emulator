@@ -43,6 +43,9 @@ a = Analysis(
 
 pyz = PYZ(a.pure)
 
+# 无头模式只使用像素和音频接口，去除 pygame 钩子默认收集的未使用字体。
+a.datas = [item for item in a.datas if Path(item[0]).name.lower() != "freesansbold.ttf"]
+
 exe = EXE(
     pyz,
     a.scripts,

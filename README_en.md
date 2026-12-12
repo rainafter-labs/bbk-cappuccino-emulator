@@ -319,6 +319,8 @@ This repository works both as a standalone Python CLI/GUI emulator and as the **
 
 ## License
 
+Build the Sidecar from a clean Git checkout with uv-managed Python and zstd. Packaging verifies SHA-256 hashes against `uv.lock` and the native source pins. Set `BBK_SOURCE_CACHE` to reuse previously downloaded source archives by filename. Distribute `SOURCE.md`, `SOURCES/`, `THIRD-PARTY-NOTICES.md` and `LICENSES/` alongside the binaries.
+
 Copyright (C) 2026 IceTeacher
 
 The source code of this project is licensed under the **[GNU General Public License v2.0 (`GPL-2.0-only`)](LICENSE)**.

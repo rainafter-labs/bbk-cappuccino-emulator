@@ -11,7 +11,6 @@ import json
 import os
 from pathlib import Path
 import platform
-import shutil
 import subprocess
 import sys
 import tarfile
@@ -21,6 +20,9 @@ import tomllib
 from typing import Any
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT_DIR / "packaging"))
+from bundle_licenses import write_bundle
+
 SRC_DIR = ROOT_DIR / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
@@ -45,6 +47,7 @@ _FORBIDDEN_EXACT_NAMES = frozenset(
         "demand_paging_rom0",
         "nand_fat.img",
         "sd_card.img",
+        "freesansbold.ttf",
     }
 )
 _FORBIDDEN_SUFFIXES = (".sym", ".img", ".rar")
@@ -334,9 +337,8 @@ def build_sidecar(
         if not bundle_dir.is_dir():
             raise RuntimeError(f"Expected PyInstaller onedir at {bundle_dir}")
 
-        license_src = ROOT_DIR / "LICENSE"
-        if license_src.is_file():
-            shutil.copy2(license_src, bundle_dir / "LICENSE")
+        commit = get_git_sha()
+        write_bundle(ROOT_DIR, bundle_dir, commit)
 
         manifest = build_sidecar_manifest(
             version=version,
@@ -344,7 +346,7 @@ def build_sidecar(
             target_triple=target_triple,
             unicorn_archs=detect_unicorn_archs(),
             python_version=platform.python_version(),
-            git_sha=get_git_sha(),
+            git_sha=commit,
         )
         manifest_text = json.dumps(manifest, indent=2) + "\n"
         (bundle_dir / "sidecar.json").write_bytes(manifest_text.encode("utf-8"))
