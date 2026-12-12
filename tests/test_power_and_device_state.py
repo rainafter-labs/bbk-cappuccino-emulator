@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import struct
 import threading
 import time
 from pathlib import Path
@@ -330,43 +331,75 @@ def test_real_firmware_observes_backlight_and_runtime_power_env(
         )
         assert float(machine.device_state["backlight"]) > 0.0
 
-        # Verify E5: runtime battery_pct + charger plug-in + BMT ILM dispatch + headset route
+        # Verify E5: runtime battery_pct + charger plug-in + BMT/UEM/AUX ILM dispatch + headset route
         base_dispatched = machine.ilm_injector.dispatched_count
         machine.set_power_env(battery_pct=20, charger=True, headset=True)
         assert machine.auxadc.battery_pct == 20
         assert machine.auxadc.read(0x0028, 2) == AuxAdcDevice.VCHARGER_PLUGGED
         assert (machine.pmu.read(PmuDevice.CHR_DET_REG, 2) & PmuDevice.CHR_DET_BIT) != 0
+        assert machine.uc.mem_read(0xF14755D4, 1)[0] == 0  # CHARGER_PLUG_IN = 0
         assert route_events == ["headset"]
 
-        for _ in range(160):
+        for _ in range(240):
             ok, _ = machine.step_slice(250_000)
             assert ok, f"Machine failed after charger plug-in: {machine.diag.fatal_error}"
             if (
-                machine.ilm_injector.dispatched_count >= base_dispatched + 1
+                machine.ilm_injector.dispatched_count >= base_dispatched + 3
                 and machine.ilm_injector.pending_count() == 0
                 and machine.uc.mem_read(0xF14755D5, 1)[0] == 0
+                and machine.uc.mem_read(0xF1591BF4, 1)[0] == 1
             ):
                 break
-        assert machine.ilm_injector.dispatched_count >= base_dispatched + 1
+        assert machine.ilm_injector.dispatched_count >= base_dispatched + 3
         assert machine.ilm_injector.pending_count() == 0
         assert machine.uc.mem_read(0xF14755D5, 1)[0] == 0
+        assert machine.uc.mem_read(0xF1591BF4, 1)[0] == 1  # isEarphonePlugged
+        uem_ptr = struct.unpack("<I", machine.uc.mem_read(0xF151AC24, 4))[0]
+        assert machine.uc.mem_read(uem_ptr + 24, 1)[0] < 7
 
         # Unplug charger and headset, raise battery to 95%
+        dispatched_mid = machine.ilm_injector.dispatched_count
         machine.set_power_env(battery_pct=95, charger=False, headset=False)
         assert machine.auxadc.battery_pct == 95
         assert machine.auxadc.read(0x0028, 2) == 0
         assert (machine.pmu.read(PmuDevice.CHR_DET_REG, 2) & PmuDevice.CHR_DET_BIT) == 0
+        assert machine.uc.mem_read(0xF14755D4, 1)[0] == 1  # CHARGER_PLUG_OUT = 1
         assert route_events == ["headset", "speaker"]
 
-        for _ in range(160):
+        for _ in range(240):
             ok, _ = machine.step_slice(250_000)
             assert ok, f"Machine failed after charger unplug: {machine.diag.fatal_error}"
             if (
-                machine.ilm_injector.dispatched_count >= base_dispatched + 2
+                machine.ilm_injector.dispatched_count >= dispatched_mid + 3
                 and machine.ilm_injector.pending_count() == 0
                 and machine.uc.mem_read(0xF14755D5, 1)[0] == 0
+                and machine.uc.mem_read(0xF1591BF4, 1)[0] == 0
             ):
                 break
-        assert machine.ilm_injector.dispatched_count >= base_dispatched + 2
+        assert machine.ilm_injector.dispatched_count >= dispatched_mid + 3
         assert machine.ilm_injector.pending_count() == 0
         assert machine.uc.mem_read(0xF14755D5, 1)[0] == 0
+        assert machine.uc.mem_read(0xF1591BF4, 1)[0] == 0
+        assert machine.uc.mem_read(uem_ptr + 24, 1)[0] == 7
+
+
+def test_boot_params_explicit_false_overrides_toml_sim_and_network(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "override.toml"
+    cfg_file.write_text("[sim]\nenabled = true\n\n[network]\nenabled = true\n", encoding="utf-8")
+
+    dummy_transport = SimpleNamespace(
+        send_control=lambda *a, **kw: None,
+        send_latest_frame=lambda *a, **kw: None,
+        clear_pending_frame=lambda: None,
+        set_fast_handler=lambda *a, **kw: None,
+    )
+    session = SidecarSession(dummy_transport)
+    cfg = session._build_config_from_boot(
+        {
+            "config_path": str(cfg_file),
+            "virtual_sim": False,
+            "enable_net": False,
+        }
+    )
+    assert cfg.sim.enabled is False
+    assert cfg.network.enabled is False

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import struct
 from pathlib import Path
 from typing import Any, Callable, Self
 
@@ -329,9 +330,27 @@ class MT6235Machine:
         charger: bool | None = None,
         headset: bool | None = None,
     ) -> None:
-        """Update simulated battery percentage, charger detection/VCHARGER, and headset audio route."""
+        """Update simulated battery percentage, charger detection/VCHARGER, and headset audio/UI state."""
         if battery_pct is not None and self.auxadc is not None:
             self.auxadc.set_battery_percent(battery_pct)
+            clamped = self.auxadc.battery_pct
+            if self._rtos_started and self.syms.get_symbol("uembmt_adc_measure_done_cnf_hdlr") is not None:
+                try:
+                    # Why: 待机态 UEM 周期采样间隔约 60s（ADC_IDLE_EVAL_PERIOD=2166 * COUNT=6）且带防抖滞回；
+                    # 置位首次测量直通标志 0xF13C8274 并主动向 MOD_UEM (13) 投递 MSG_ID_BMT_ADC_MEASURE_DONE_CONF (0x1EBF)，
+                    # 同时按 Battery_Level_Info (3.55V..3.87V) 线性映射至 3.56V..3.95V（高于 3.35V 关机阈值），实现电量条即时响应。
+                    vbat_uv = 3_560_000 + round((clamped / 100.0) * (3_950_000 - 3_560_000))
+                    vchr_uv = 5_000_000 if self._charger_connected else 0
+                    self.uc.mem_write(0xF13C8274, b"\x01")
+                    self.ilm_injector.enqueue(
+                        47,
+                        13,
+                        122,
+                        0x1EBF,
+                        payload=struct.pack("<IIII", 0, vbat_uv, 0, vchr_uv),
+                    )
+                except UcError:
+                    pass
 
         if charger is not None:
             connected = bool(charger)
@@ -343,8 +362,9 @@ class MT6235Machine:
                 self.pmu.set_charger_detected(connected)
             if changed and self._rtos_started and self.syms.get_symbol("bmt_set_chr_status") is not None:
                 try:
-                    # Match bmt_set_chr_status @ 0x001bac2c state flags before notifying MOD_BMT.
-                    self.uc.mem_write(0xF14755D4, b"\x01" if connected else b"\x00")
+                    # Why: 经反汇编 CHRDET_HISR @ 0x0003868c 与 bmt_set_chr_status @ 0x001bac2c 确认，
+                    # 0xF14755D4 = 0x00 表示 CHARGER_PLUG_IN（插入），0x01 表示 CHARGER_PLUG_OUT（拔出）。
+                    self.uc.mem_write(0xF14755D4, b"\x00" if connected else b"\x01")
                     pending_flag = self.uc.mem_read(0xF14755D5, 1)[0]
                     if pending_flag == 0:
                         self.uc.mem_write(0xF14755D5, b"\x01")
@@ -359,6 +379,15 @@ class MT6235Machine:
                 backend = getattr(self.audio, "backend", None)
                 if backend is not None and hasattr(backend, "set_route"):
                     backend.set_route("headset" if hs else "speaker")
+                if self._rtos_started and self.syms.get_symbol("uemdrv_aux_id_hdlr") is not None:
+                    try:
+                        # Why: 经反汇编 aux_poll_read_result @ 0x001b18b8 与 uemdrv_aux_id_hdlr @ 0x00744e20 确认，
+                        # MOD_UEM (13) 接收 MSG_ID_AUX_ID (0x1EC9) 时 local_para[4] = 2 为耳机插入、0 为耳机拔出，
+                        # 同步翻转 aux_state @ 0xF0507B62（0=插入，1=拔出）以联动弹窗与状态栏耳机图标。
+                        self.uc.mem_write(0xF0507B62, b"\x00" if hs else b"\x01")
+                        self.ilm_injector.enqueue(48, 13, 122, 0x1EC9, payload=b"\x02\x00" if hs else b"\x00\x00")
+                    except UcError:
+                        pass
 
     def read_guest_file(self, guest_path: str) -> bytes | None:
         """Read a guest file by MTK drive path (`C:\\...`, `D:\\...`, `E:\\...`) from virtual disks."""
