@@ -105,11 +105,13 @@ jobs:
 
       - name: Determine release version
         id: meta
+        env:
+          VERSION_OVERRIDE: ${{ github.event.inputs.version }}
         shell: bash
         run: |
-          if [ -n "${{ github.event.inputs.version }}" ]; then
-            ver="${{ github.event.inputs.version }}"
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+          if [ -n "$VERSION_OVERRIDE" ]; then
+            ver="$VERSION_OVERRIDE"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             ver="${GITHUB_REF_NAME#v}"
           else
             ver="$(uv run --frozen --no-sync python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'], end='')" | tr -d '\r')"
@@ -165,3 +167,14 @@ jobs:
             > **重要声明**：本发布包仅为供桌面端外壳程序通过标准输入输出协议调用的 **Sidecar 组件**，**并非可直接打开使用的完整模拟器**（不包含图形界面，也不包含任何固件 ROM、字库或用户数据镜像）。
 
             注意：上游发布的 Sidecar 归档包均为未签名产物；由下游桌面端在应用打包阶段统一完成代码签名与公证（notarization）。
+
+      - name: 通知产品仓库验证新发行版
+        env:
+          GH_TOKEN: ${{ secrets.BBK_DISPATCH_TOKEN }}
+        shell: bash
+        run: |
+          if [[ -n "$GH_TOKEN" ]]; then
+            gh api --method POST repos/rainafter-labs/bbk-cappuccino/dispatches -f event_type=upstream-release
+          else
+            echo "未配置通知令牌，由产品仓库的定时任务检查更新。"
+          fi
