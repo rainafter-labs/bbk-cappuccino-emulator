@@ -112,8 +112,11 @@ Started from wanting to bring back an old feature phone we used to own, this pro
   - `mmio/`: 64 KiB-aligned `MmioBus` and peripherals (`cirq`, `timer`, `dsp_idma`, `lcd`, `keypad`, `sim`, `system`)
   - `hle/`: HLE hook manager, Boot MMU, thread-safe ILM injector, FDM5 storage, virtual SIM, and `audio/`, `camera/`, `network/` subsystems
   - `ui/`: Pygame/SDL2 interactive display loop and PC-to-phone key mapping
+  - `server/`: Headless Sidecar service (`mtk6235-sidecar`), big-endian stdio binary protocol `v1`, zero-dependency strict MessagePack codec, and offline firmware/SD helpers
   - `platform.py`, `cli.py`, `__main__.py`: Cross-platform binary/SoundFont discovery and CLI entrypoint
+- `docs/protocol/`: MT6235 Sidecar binary protocol `v1` specification and bounds contract.
 - `docs/assets/`: Emulator screenshots (`240×320` PNG) and light/dark architecture diagrams (SVG) embedded in the READMEs.
+- `packaging/`: Five-platform `mtk6235-sidecar` build, audit, and smoke-test scripts (`build_sidecar.py`).
 - `emulator.example.toml`: Configuration template (copy to `emulator.toml`, ignored by git).
 - `data/`: Local runtime artifacts (ignored by git: `nand_fat.img`, `sd_card.img`, frame dumps, optional `*.sf2` SoundFont).
 - `run.py`: Thin backward-compatible launcher forwarding to `mtk6235.cli:main`.
@@ -294,6 +297,19 @@ Run the full test suite (includes cold boot and end-to-end integration tests; re
 ```bash
 uv run pytest -v
 ```
+
+## Role in bbk-cappuccino & Four-Repo Collaboration
+
+This repository works both as a standalone Python CLI/GUI emulator and as the **hardware and firmware emulation engine** of the **bbk-cappuccino** four-repository architecture:
+
+| Repository | Role | Integration with This Repository | License |
+| --- | --- | --- | --- |
+| **bbk-cappuccino-emulator** (this repo) | MT6235B hardware, RTOS & firmware emulation | Provides the `mtk6235` CLI/GUI and headless `mtk6235-sidecar`; owns the [stdio binary protocol v1](docs/protocol/README.md) spec and 20 golden fixtures in `tests/fixtures/protocol/v1/`, publishing 5-platform sidecar archives | `GPL-2.0-only` |
+| [bbk-cappuccino-desktop](https://github.com/rainafter-labs/bbk-cappuccino-desktop) | 3D desktop shell, rendering & audio consumer | Spawns `mtk6235-sidecar` as an isolated child process over big-endian stdio v1 to consume `240×320` frames, 8-channel audio, and device state while sending keypad/peripheral input; declares compatible ranges in `upstreams.toml` | `GPL-3.0-or-later` |
+| [bbk-cappuccino-blender](https://github.com/rainafter-labs/bbk-cappuccino-blender) | 1:1 measured 3D phone assets | Provides dual-colorway geometry, `ScreenLCD` placeholder, and key/anchor mappings onto which the desktop shell projects this emulator's display and audio routing | Scripts `GPL-2.0-or-later`; assets `CC-BY-SA-4.0 OR GPL-2.0-or-later`; fonts `OFL-1.1` |
+| [bbk-cappuccino](https://github.com/rainafter-labs/bbk-cappuccino) | Multi-repo workspace & product release hub | Orchestrates local co-development (`meta` + `just bootstrap` / `just sync` / `just test-integration`); receives `upstream-release` dispatch notifications when this repo publishes a sidecar tag to run integration checks and build five-platform `release.lock.json` bundles | `GPL-3.0-or-later` |
+
+> **Process & License Isolation**: Because this repository is licensed under strong copyleft `GPL-2.0-only`, the desktop shell executes `mtk6235-sidecar` strictly as an independent child process over stdio pipes without static linking.
 
 ## Legal Notice & Disclaimer
 

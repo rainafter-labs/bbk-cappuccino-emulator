@@ -112,8 +112,11 @@
   - `mmio/`：64 KiB 页对齐 `MmioBus` 与外设（`cirq`、`timer`、`dsp_idma`、`lcd`、`keypad`、`sim`、`system`）
   - `hle/`：HLE 钩子管理、Boot MMU、ILM 注入器、FDM5 存储与虚拟 SIM，以及 `audio/`、`camera/`、`network/` 子系统
   - `ui/`：Pygame/SDL2 交互窗口与键位映射
+  - `server/`：headless Sidecar 服务（`mtk6235-sidecar`）、大端 stdio 二进制协议 `v1`、零依赖严格 MessagePack 编解码器与离线固件/SD 工具子命令
   - `platform.py`、`cli.py`、`__main__.py`：跨平台二进制/SoundFont 探测与 CLI 入口
+- `docs/protocol/`：MT6235 Sidecar 二进制协议 `v1` 规范与边界约束文档。
 - `docs/assets/`：README 展示用模拟器运行截图（`240×320` PNG）与浅色/深色架构流程图（SVG）。
+- `packaging/`：五平台 `mtk6235-sidecar` 打包与自检脚本（`build_sidecar.py`）。
 - `emulator.example.toml`：配置文件模板（复制为 `emulator.toml` 使用，已由 `.gitignore` 忽略）。
 - `data/`：本地运行时产物目录（已由 `.gitignore` 忽略，存放 `nand_fat.img`、`sd_card.img`、抓帧 PNG 与可选 `*.sf2` 音色库）。
 - `run.py`：向后兼容的启动包装脚本（转发至 `mtk6235.cli:main`）。
@@ -296,6 +299,19 @@ uv run pytest -v
 ```
 
 参与开发或提交变更前，请阅读 [AGENTS.md](AGENTS.md) 了解架构不变量与验证门禁，并可使用 `.agents/skills/` 中的 [commit-message](.agents/skills/commit-message/SKILL.md) 与 [commit-message-groups](.agents/skills/commit-message-groups/SKILL.md) 生成符合规范的中文提交说明。
+
+## 在 bbk-cappuccino 系列中的定位与四仓库协作
+
+本仓库既可作为独立 Python CLI/GUI 模拟器运行，也是 **bbk-cappuccino** 四仓库体系中的**硬件与固件模拟引擎**：
+
+| 仓库 | 角色 | 与本仓库的协作方式 | 许可证 |
+| --- | --- | --- | --- |
+| **bbk-cappuccino-emulator**（本仓库） | MT6235B 硬件 + RTOS + 固件模拟 | 提供 `mtk6235` CLI/GUI 与 `mtk6235-sidecar` 无头子进程；维护 [stdio 二进制协议 v1](docs/protocol/README.md) 规范与 `tests/fixtures/protocol/v1/` 20 组金标样本，发布五平台 Sidecar 归档 | `GPL-2.0-only` |
+| [bbk-cappuccino-desktop](https://github.com/rainafter-labs/bbk-cappuccino-desktop) | 3D 桌面壳、渲染与音频消费端 | 以独立子进程拉起 `mtk6235-sidecar`，通过大端 stdio 协议接收 `240×320` 帧、8 通道音频与设备状态并回传按键/外设控制；在 `upstreams.toml` 声明兼容范围并校验 20 组金标样本 | `GPL-3.0-or-later` |
+| [bbk-cappuccino-blender](https://github.com/rainafter-labs/bbk-cappuccino-blender) | 1:1 实测 3D 机身资产 | 提供黑白双配色模型、`ScreenLCD` 占位与按键/锚点映射，由桌面端将本模拟器的画面、按键状态与音频路由绑定到 3D 模型 | 脚本 `GPL-2.0-or-later`；模型纹理 `CC-BY-SA-4.0 OR GPL-2.0-or-later`；字体 `OFL-1.1` |
+| [bbk-cappuccino](https://github.com/rainafter-labs/bbk-cappuccino) | 多仓库工作区与产品发布中心 | 通过 `meta` + `just` 编排本地四仓库联调（`just bootstrap` / `just sync` / `just test-integration`）；本仓库发布新 Sidecar Tag 后触发 `upstream-release` dispatch 通知根仓库，参与联合验证与 `release.lock.json` 五平台便携包构建 | `GPL-3.0-or-later` |
+
+> **许可证隔离边界**：由于本仓库采用强传染性的 `GPL-2.0-only`，桌面端始终以独立子进程（`mtk6235-sidecar`）通过标准输入输出管道通信，不与任何下游代码静态链接。
 
 ## 合规与版权声明
 
