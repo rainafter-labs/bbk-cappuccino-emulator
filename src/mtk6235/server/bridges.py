@@ -138,8 +138,11 @@ class SidecarSession:
                 cli_overrides["virtual_sim"] = True
             else:
                 cli_overrides["no_sim"] = True
-        if params.get("enable_net") is True:
-            cli_overrides["net"] = True
+        if "enable_net" in params and params["enable_net"] is not None:
+            if bool(params["enable_net"]):
+                cli_overrides["net"] = True
+            else:
+                cli_overrides["no_net"] = True
         if params.get("https_proxy") is False:
             cli_overrides["no_https_proxy"] = True
 

@@ -227,7 +227,9 @@ def _apply_cli_overrides(cfg: EmulatorConfig, overrides: Mapping[str, Any]) -> b
         cfg.camera.enabled = True
         cfg.camera.device = str(overrides["camera"])
 
-    if overrides.get("net"):
+    if overrides.get("no_net"):
+        cfg.network.enabled = False
+    elif overrides.get("net"):
         cfg.network.enabled = True
     if overrides.get("no_https_proxy"):
         cfg.network.https_proxy = False
