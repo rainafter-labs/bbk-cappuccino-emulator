@@ -309,13 +309,13 @@ This repository works both as a standalone Python CLI/GUI emulator and as the **
 | [bbk-cappuccino-blender](https://github.com/rainafter-labs/bbk-cappuccino-blender) | 1:1 measured 3D phone assets | Provides dual-colorway geometry, `ScreenLCD` placeholder, and key/anchor mappings onto which the desktop shell projects this emulator's display and audio routing | Scripts `GPL-2.0-or-later`; assets `CC-BY-SA-4.0 OR GPL-2.0-or-later`; fonts `OFL-1.1` |
 | [bbk-cappuccino](https://github.com/rainafter-labs/bbk-cappuccino) | Multi-repo workspace & product release hub | Orchestrates local co-development (`meta` + `just bootstrap` / `just sync` / `just test-integration`); receives `upstream-release` dispatch notifications when this repo publishes a sidecar tag to run integration checks and build five-platform `release.lock.json` bundles | `GPL-3.0-or-later` |
 
-> **Process & License Isolation**: Because this repository is licensed under strong copyleft `GPL-2.0-only`, the desktop shell executes `mtk6235-sidecar` strictly as an independent child process over stdio pipes without static linking.
+> **Process boundary**: The desktop communicates with the independent `mtk6235-sidecar` process over stdio. Each component implements the protocol separately.
 
 ## Legal Notice & Disclaimer
 
 1. **No Retail Firmware or Proprietary Assets Included**: This repository contains only the emulator source code built atop open-source libraries. It **does not include, provide, or distribute** any BBK/vivo retail firmware binaries (`ROM`, `SECONDARY_ROM`, `DEMAND_PAGING_ROM0`), symbol tables (`.sym`), factory resource archives, dictionaries/English courseware (`.dexp` / `.dzd`), or copyrighted media files. Users must supply firmware legally extracted from hardware they own, strictly for personal study, research, and preservation.
 2. **Trademarks & Third-Party Copyrights**: All trademarks and copyrights for "BBK (步步高)", "vivo", and pre-installed or third-party applications (such as UC Browser, QQ Landlords, English Hall, etc.) belong to their respective owners. This project is an independent clean-room simulation of `MT6235B` hardware behavior and standard interfaces, and is neither affiliated with nor endorsed by any original manufacturer or software vendor.
-3. **Non-Commercial Study Scope**: This project is strictly intended for computer systems education and historical hardware preservation. Any commercial repackaging, paid distribution, redistribution of copyrighted firmware/assets, or infringing use is strongly discouraged and remains the sole responsibility of the actor.
+3. **Project purpose**: This project supports computer systems education and hardware preservation. The software license covers only material the authors may license. Third-party firmware, artwork and marks require separate rights.
 
 ## License
 
@@ -323,7 +323,8 @@ Copyright (C) 2026 IceTeacher
 
 The source code of this project is licensed under the **[GNU General Public License v2.0 (`GPL-2.0-only`)](LICENSE)**.
 
-- **Strong Copyleft & Anti-Proprietary Protection**: Under GPLv2, any individual or organization (including commercial entities) that modifies, extends, or distributes this software—or integrates it into another distributed product—**must retain all copyright notices and release the complete corresponding source code of any derivative work under `GPL-2.0-only`**. Closed-source modification or proprietary commercial packaging is prohibited.
+- **Use and distribution**: Commercial use, paid distribution and private modification are allowed. Private changes need not be published. When distributing covered modifications, retain copyright and license notices, identify changes and dates, and license the covered work under GPLv2. For binaries, provide complete corresponding source or follow another applicable option under section 3.
+- **Protocol exception**: The [specification](docs/protocol/README.md) and [synthetic fixtures and manifest](tests/fixtures/protocol/v1/) are available under the [MIT License](docs/protocol/LICENSE). The emulator, codecs and fixture generator remain `GPL-2.0-only`.
 - **Core Third-Party Dependencies**:
   - [Unicorn Engine](https://github.com/unicorn-engine/unicorn): Core engine licensed under `GPL-2.0-only` (`include/` headers under `LGPL-2`, Python bindings under `BSD`); this project adopts `GPL-2.0-only` for full license compatibility with the underlying engine.
   - [pygame-ce](https://github.com/pygame-community/pygame-ce): `LGPL-2.1`.

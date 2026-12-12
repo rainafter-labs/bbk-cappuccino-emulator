@@ -311,13 +311,13 @@ uv run pytest -v
 | [bbk-cappuccino-blender](https://github.com/rainafter-labs/bbk-cappuccino-blender) | 1:1 实测 3D 机身资产 | 提供黑白双配色模型、`ScreenLCD` 占位与按键/锚点映射，由桌面端将本模拟器的画面、按键状态与音频路由绑定到 3D 模型 | 脚本 `GPL-2.0-or-later`；模型纹理 `CC-BY-SA-4.0 OR GPL-2.0-or-later`；字体 `OFL-1.1` |
 | [bbk-cappuccino](https://github.com/rainafter-labs/bbk-cappuccino) | 多仓库工作区与产品发布中心 | 通过 `meta` + `just` 编排本地四仓库联调（`just bootstrap` / `just sync` / `just test-integration`）；本仓库发布新 Sidecar Tag 后触发 `upstream-release` dispatch 通知根仓库，参与联合验证与 `release.lock.json` 五平台便携包构建 | `GPL-3.0-or-later` |
 
-> **许可证隔离边界**：由于本仓库采用强传染性的 `GPL-2.0-only`，桌面端始终以独立子进程（`mtk6235-sidecar`）通过标准输入输出管道通信，不与任何下游代码静态链接。
+> **进程边界**：桌面端通过标准输入输出与独立的 `mtk6235-sidecar` 子进程通信。双方分别实现协议，桌面端不链接模拟器源码。
 
 ## 合规与版权声明
 
 1. **不包含任何原厂固件与商业资源**：本仓库仅提供基于开源引擎构建的模拟器软件代码，**不包含、不提供、也不分发**任何步步高/BBK/vivo 原厂固件二进制文件（`ROM`、`SECONDARY_ROM`、`DEMAND_PAGING_ROM0`）、固件符号表（`.sym`）、出厂内置资源包、词典/英语学习课件（`.dexp` / `.dzd`）或音频媒体文件。用户运行本模拟器所需的全部固件与资源均须自行从合法持有的实体设备中提取，且仅限个人学习、教学研究与怀旧体验使用。
 2. **商标与第三方软件著作权声明**：文中及界面中涉及的“步步高（BBK）”“vivo”以及原厂/预装软件名称与界面元素（如 UC 浏览器、QQ 斗地主、英语学堂等）的商标及著作权均归各自原权利人所有。本项目为针对 `MT6235B` 硬件外设与标准接口行为的独立模拟实现，与上述厂商及原软件开发商无任何隶属、合作、授权或商业关联。
-3. **非商业研究定位与禁止滥用**：本项目严格定位于计算机体系结构/操作系统学习与历史硬件数字保存，**不鼓励、不支持任何形式的商业化打包、有偿分发、盗版资源传播或侵犯原厂权益的行为**。因违反当地法律法规或擅自商用导致的法律责任由行为人自行承担。
+3. **项目用途**：本项目用于计算机系统教学与历史硬件保存。下述软件许可仅涵盖作者有权授权的内容。使用或分发第三方固件、素材及标识须另行取得相应权利。
 
 ## 开源许可证
 
@@ -325,7 +325,8 @@ Copyright (C) 2026 IceTeacher
 
 本项目源代码基于 **[GNU General Public License v2.0（GPL-2.0-only）](LICENSE)** 开源发布。
 
-- **强传染性与禁止闭源商用说明**：依据 GPLv2 条款，任何个人或组织（含商业主体）若对本项目进行修改、二次开发或将其整合分发，**必须保留原始版权与许可声明，并以相同的 `GPL-2.0-only` 协议公开全部修改及衍生作品的完整源代码**，不得闭源修改或进行私有化商业独占。
+- **使用与分发**：允许商业使用、收费分发和内部修改。仅在内部使用的修改无需公开。分发受 GPLv2 约束的修改版时，应保留版权和许可声明、注明修改及日期，并依 GPLv2 授权。分发二进制时须按第 3 条提供完整对应源代码或履行该条规定的其他适用义务。
+- **协议例外**：[协议规范](docs/protocol/README.md)与[合成样本及清单](tests/fixtures/protocol/v1/)另按 [MIT](docs/protocol/LICENSE) 授权。模拟器、编解码实现和样本生成脚本仍适用 `GPL-2.0-only`。
 - **核心第三方依赖许可**：
   - [Unicorn Engine](https://github.com/unicorn-engine/unicorn)：核心引擎遵循 `GPL-2.0-only`（`include/` 头文件为 `LGPL-2`，Python 绑定为 `BSD`），本项目遵循 `GPL-2.0-only` 以确保与底层引擎完全兼容；
   - [pygame-ce](https://github.com/pygame-community/pygame-ce)：遵循 `LGPL-2.1`；

@@ -1,5 +1,8 @@
 # MT6235 Sidecar 二进制协议规范（v1）
 
+<!-- SPDX-License-Identifier: MIT -->
+本规范与 [v1 合成样本及清单](../../tests/fixtures/protocol/v1/)采用 [MIT 许可证](LICENSE)。复制时请保留版权及许可声明。编解码实现与样本生成器采用 GPL-2.0-only。
+
 - **协议版本号**：`protocol_version = "1.0"`（`PROTOCOL_MAJOR = 1`，`PROTOCOL_MINOR = 0`）
 - **实现真源**：[src/mtk6235/server/protocol.py](../../src/mtk6235/server/protocol.py)
 - **金标样本**：[tests/fixtures/protocol/v1/](../../tests/fixtures/protocol/v1/)（由合成画面与合成音频生成，不含固件内容）
