@@ -171,7 +171,7 @@ jobs:
 
             注意：上游发布的 Sidecar 归档包均为未签名产物；由下游桌面端在应用打包阶段统一完成代码签名与公证（notarization）。
 
-      - name: 通知产品仓库验证新发行版
+      - name: Notify product repository of new release
         env:
           GH_TOKEN: ${{ secrets.BBK_DISPATCH_TOKEN }}
         shell: bash
