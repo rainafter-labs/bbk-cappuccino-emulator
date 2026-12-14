@@ -92,7 +92,12 @@ jobs:
           # 与 Unicorn 内部的 setjmp/longjmp 冲突并导致 0xC0000409（Unicorn #2281 / PyInstaller #9352）。
           PYINSTALLER_COMPILE_BOOTLOADER: "1"
           PYINSTALLER_BOOTLOADER_WAF_ARGS: "--no-cfg"
-        run: uv sync --frozen --extra packaging --no-binary-package pyinstaller --reinstall-package pyinstaller --no-cache
+          # 避免 windows-2022 默认 %TEMP% 含 8.3 短路径 RUNNER~1 导致 waf 计算相对路径失败。
+          TEMP: ${{ runner.temp }}\pyi-tmp
+          TMP: ${{ runner.temp }}\pyi-tmp
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
+          uv sync --frozen --extra packaging --no-binary-package pyinstaller --reinstall-package pyinstaller --no-cache
 
       - name: Install zstd (Linux)
         if: runner.os == 'Linux'
