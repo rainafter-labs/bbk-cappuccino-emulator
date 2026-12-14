@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import ctypes
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
-import pygame
-from PIL import Image
+from PIL import Image, ImageChops
 
 if TYPE_CHECKING:
     from .cirq import CirqDevice
@@ -14,10 +13,11 @@ LCD_WIDTH = 240
 LCD_HEIGHT = 320
 LCD_ORIGIN = 512
 
-_RGB565_MASKS = (0xF800, 0x07E0, 0x001F, 0)
-_RGB24_MASKS = (0x0000FF, 0x00FF00, 0xFF0000, 0)
-_BGR24_MASKS = (0xFF0000, 0x00FF00, 0x0000FF, 0)
-_BGRA32_MASKS = (0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000)
+# RGB888 -> 小端 RGB565 查找表，配合 Pillow C 层通道合并避免引入 pygame/SDL2 依赖。
+_R_HI_LUT = [x & 0xF8 for x in range(256)]
+_G_HI_LUT = [x >> 5 for x in range(256)]
+_G_LO_LUT = [(x & 0x1C) << 3 for x in range(256)]
+_B_LO_LUT = [x >> 3 for x in range(256)]
 
 
 def _build_rgb565_lut() -> list[tuple[int, int, int]]:
@@ -36,66 +36,38 @@ def _build_rgb565_lut() -> list[tuple[int, int, int]]:
 _RGB565_LUT = _build_rgb565_lut()
 
 
-def _write_surface_pixels(
-    surf: pygame.Surface,
-    data: memoryview | bytes | bytearray,
-    w: int,
-    h: int,
-    bpp: int,
-) -> None:
-    pitch = surf.get_pitch()
-    row_bytes = w * bpp
-    with memoryview(surf.get_buffer()) as mv:
-        if pitch == row_bytes:
-            mv[: row_bytes * h] = data[: row_bytes * h]
-        else:
-            for y in range(h):
-                src_off = y * row_bytes
-                dst_off = y * pitch
-                mv[dst_off : dst_off + row_bytes] = data[src_off : src_off + row_bytes]
+def rgb565_to_rgb_image(raw: bytes | bytearray | memoryview, w: int, h: int) -> Image.Image:
+    """将紧凑小端 RGB565 字节解码为 RGB PIL 图像。"""
+    expected = w * h * 2
+    if len(raw) < expected:
+        buf = bytes(raw).ljust(expected, b"\x00")
+        return Image.frombytes("RGB", (w, h), buf, "raw", "BGR;16")
+    return Image.frombuffer("RGB", (w, h), raw[:expected], "raw", "BGR;16", 0, 1)
 
 
-def _read_surface_pixels(surf: pygame.Surface, w: int, h: int, bpp: int) -> bytes:
-    pitch = surf.get_pitch()
-    row_bytes = w * bpp
-    with memoryview(surf.get_buffer()) as mv:
-        if pitch == row_bytes:
-            return bytes(mv[: row_bytes * h])
-        out = bytearray(row_bytes * h)
-        for y in range(h):
-            src_off = y * pitch
-            dst_off = y * row_bytes
-            out[dst_off : dst_off + row_bytes] = mv[src_off : src_off + row_bytes]
-        return bytes(out)
+def rgb_image_to_rgb565(img: Image.Image) -> bytes:
+    """将 RGB PIL 图像打包为紧凑小端 RGB565 字节。"""
+    rgb = img if img.mode == "RGB" else img.convert("RGB")
+    r, g, b = rgb.split()
+    lo = ImageChops.add(g.point(_G_LO_LUT), b.point(_B_LO_LUT))
+    hi = ImageChops.add(r.point(_R_HI_LUT), g.point(_G_HI_LUT))
+    return Image.merge("LA", (lo, hi)).tobytes()
 
 
-def _copy_surface_into(surf: pygame.Surface, dst: bytearray, w: int, h: int, bpp: int) -> None:
-    pitch = surf.get_pitch()
-    row_bytes = w * bpp
-    with memoryview(surf.get_buffer()) as mv:
-        if pitch == row_bytes:
-            dst[:] = mv[: row_bytes * h]
-        else:
-            for y in range(h):
-                src_off = y * pitch
-                dst_off = y * row_bytes
-                dst[dst_off : dst_off + row_bytes] = mv[src_off : src_off + row_bytes]
-
-
-def _apply_layer_rotate(surf: pygame.Surface, rot: int) -> pygame.Surface:
+def _apply_layer_rotate(img: Image.Image, rot: int) -> Image.Image:
     """Apply MT6235 LCD_LCON bits 13..11 layer mirror/rotation transform."""
     if rot == 0:
-        return surf
+        return img
     if rot >= 4:
-        surf = pygame.transform.flip(surf, True, False)
+        img = img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
         rot &= 3
     if rot == 1:
-        return pygame.transform.rotate(surf, -90)
+        return img.transpose(Image.Transpose.ROTATE_270)
     if rot == 2:
-        return pygame.transform.rotate(surf, 180)
+        return img.transpose(Image.Transpose.ROTATE_180)
     if rot == 3:
-        return pygame.transform.rotate(surf, 90)
-    return surf
+        return img.transpose(Image.Transpose.ROTATE_90)
+    return img
 
 
 class LcdDevice:
@@ -112,7 +84,6 @@ class LcdDevice:
         self.name = "LCD"
         self._ram_buf = ram_buf
         self._sysram_buf = sysram_buf
-        # Cast to unsigned-byte memoryviews so SDL Surface buffer copies match element format 'B'.
         self._ram_view = memoryview(ram_buf).cast("B")
         self._sysram_view = memoryview(sysram_buf).cast("B") if sysram_buf is not None else None
         self._cirq = cirq
@@ -124,35 +95,48 @@ class LcdDevice:
         self._regs: dict[int, int] = {0x006C: 0x000000}
         self._intsta = 0
         self.framebuffer = bytearray(LCD_WIDTH * LCD_HEIGHT * 3)
-        self._fb_surf = pygame.Surface((LCD_WIDTH, LCD_HEIGHT), 0, 24, _RGB24_MASKS)
-        self._surface_cache: dict[tuple[str, int, int], pygame.Surface] = {}
+        self._fb_img = Image.new("RGB", (LCD_WIDTH, LCD_HEIGHT))
+        self._ckey_lut_cache: dict[tuple[tuple[int, int, int], int], tuple[list[int], list[int], list[int]]] = {}
+        self._alpha_scale_cache: dict[int, list[int]] = {}
         self.frame_count = 0
         self.w2m_count = 0
         self.saved_count = 0
         self._last_saved_hash: int | None = None
 
     @property
-    def fb_surface(self) -> pygame.Surface:
-        return self._fb_surf
+    def fb_surface(self) -> Any:
+        """延迟构造 Pygame Surface，仅在启用本地 SDL2 窗口时按需导入 pygame。"""
+        import pygame
 
-    def _get_surface(self, kind: str, w: int, h: int) -> pygame.Surface:
-        key = (kind, w, h)
-        surf = self._surface_cache.get(key)
-        if surf is None:
-            if len(self._surface_cache) >= 64:
-                self._surface_cache.clear()
-            if kind == "rgb565":
-                surf = pygame.Surface((w, h), 0, 16, _RGB565_MASKS)
-            elif kind == "rgb24":
-                surf = pygame.Surface((w, h), 0, 24, _RGB24_MASKS)
-            elif kind == "bgr24":
-                surf = pygame.Surface((w, h), 0, 24, _BGR24_MASKS)
-            elif kind == "bgra32":
-                surf = pygame.Surface((w, h), pygame.SRCALPHA, 32, _BGRA32_MASKS)
-            else:
-                raise ValueError(f"Unknown surface kind: {kind}")
-            self._surface_cache[key] = surf
-        return surf
+        return pygame.image.frombuffer(self.framebuffer, (LCD_WIDTH, LCD_HEIGHT), "RGB")
+
+    def _get_ckey_luts(self, ckey: tuple[int, int, int], alpha_val: int) -> tuple[list[int], list[int], list[int]]:
+        key = (ckey, alpha_val)
+        luts = self._ckey_lut_cache.get(key)
+        if luts is None:
+            if len(self._ckey_lut_cache) >= 64:
+                self._ckey_lut_cache.clear()
+            kr, kg, kb = ckey
+            lut_r = [0 if i == kr else alpha_val for i in range(256)]
+            lut_g = [0 if i == kg else alpha_val for i in range(256)]
+            lut_b = [0 if i == kb else alpha_val for i in range(256)]
+            luts = (lut_r, lut_g, lut_b)
+            self._ckey_lut_cache[key] = luts
+        return luts
+
+    def _get_alpha_scale_lut(self, opacity: int) -> list[int]:
+        lut = self._alpha_scale_cache.get(opacity)
+        if lut is None:
+            if len(self._alpha_scale_cache) >= 64:
+                self._alpha_scale_cache.clear()
+            lut = [(a * opacity) // 255 for a in range(256)]
+            self._alpha_scale_cache[opacity] = lut
+        return lut
+
+    def _build_colorkey_mask(self, img: Image.Image, ckey: tuple[int, int, int], alpha_val: int) -> Image.Image:
+        lut_r, lut_g, lut_b = self._get_ckey_luts(ckey, alpha_val)
+        r, g, b = img.split()
+        return ImageChops.lighter(ImageChops.lighter(r.point(lut_r), g.point(lut_g)), b.point(lut_b))
 
     def _read_guest_view(self, addr: int, length: int) -> memoryview:
         top = addr & 0xF8000000
@@ -181,7 +165,7 @@ class LcdDevice:
         if n > 0:
             self._ram_view[off : off + n] = data[:n]
 
-    def _write_w2m(self, roi_surf: pygame.Surface, rw: int, rh: int) -> None:
+    def _write_w2m(self, roi_img: Image.Image, rw: int, rh: int) -> None:
         w2m_addr = self._regs.get(0x004C, 0)
         if w2m_addr == 0:
             return
@@ -193,27 +177,17 @@ class LcdDevice:
         fmt_bits = w2m_con & 0x0006
 
         if fmt_bits == 0x0000:  # RGB565 (2 bpp)
-            dst = self._get_surface("rgb565", rw, rh)
-            dst.set_colorkey(None)
-            dst.set_alpha(None)
-            dst.blit(roi_surf, (0, 0))
+            out = rgb_image_to_rgb565(roi_img)
             bpp_out = 2
-        elif fmt_bits == 0x0002:  # ARGB8888 (4 bpp)
-            dst = self._get_surface("bgra32", rw, rh)
-            dst.fill((0, 0, 0, 255))
-            dst.set_alpha(None)
-            dst.blit(roi_surf, (0, 0))
+        elif fmt_bits == 0x0002:  # ARGB8888 / BGRA32 little-endian (4 bpp)
+            out = roi_img.convert("RGBA").tobytes("raw", "BGRA")
             bpp_out = 4
         elif fmt_bits == 0x0004:  # RGB888 / BGR24 little-endian (3 bpp)
-            dst = self._get_surface("bgr24", rw, rh)
-            dst.set_colorkey(None)
-            dst.set_alpha(None)
-            dst.blit(roi_surf, (0, 0))
+            out = roi_img.tobytes("raw", "BGR")
             bpp_out = 3
         else:
             return
 
-        out = _read_surface_pixels(dst, rw, rh, bpp_out)
         if pitch_px == rw:
             self._write_guest_bytes(w2m_addr, out)
         else:
@@ -263,8 +237,7 @@ class LcdDevice:
             rx0, ry0, rx1, ry1 = roi_x, roi_y, roi_x + roi_w, roi_y + roi_h
 
         rw, rh = rx1 - rx0, ry1 - ry0
-        roi_surf = self._get_surface("rgb24", rw, rh)
-        roi_surf.fill(bg_rgb)
+        roi_img = Image.new("RGB", (rw, rh), bg_rgb)
 
         enabled = [i for i in range(6) if (wroicon & (1 << (31 - i))) != 0]
         if not enabled:
@@ -295,55 +268,74 @@ class LcdDevice:
             fmt = (lcon >> 9) & 0x3
             opacity_en = bool((lcon >> 8) & 1)
             opacity = lcon & 0xFF
+            eff_opacity = opacity if opacity_en else 255
+            if eff_opacity == 0:
+                continue
             src_key_en = bool((lcon >> 14) & 1)
 
             bpp = 3 if fmt == 3 else (4 if fmt == 0 and (lcon & 0x80000) else 2)
-            raw = self._read_guest_view(laddr, lw * lh * bpp)
-            if len(raw) < lw * lh * bpp:
+            raw_len = lw * lh * bpp
+            raw = self._read_guest_view(laddr, raw_len)
+            if len(raw) < raw_len:
                 continue
 
             if bpp == 2:
-                ls = self._get_surface("rgb565", lw, lh)
-                _write_surface_pixels(ls, raw, lw, lh, 2)
+                ls = Image.frombuffer("RGB", (lw, lh), raw[:raw_len], "raw", "BGR;16", 0, 1)
                 ckey = _RGB565_LUT[lkey & 0xFFFF] if src_key_en else None
             elif bpp == 3:
-                ls = self._get_surface("bgr24", lw, lh)
-                _write_surface_pixels(ls, raw, lw, lh, 3)
+                ls = Image.frombuffer("RGB", (lw, lh), raw[:raw_len], "raw", "BGR", 0, 1)
                 ckey = ((lkey >> 16) & 0xFF, (lkey >> 8) & 0xFF, lkey & 0xFF) if src_key_en else None
             else:
-                ls = self._get_surface("bgra32", lw, lh)
-                _write_surface_pixels(ls, raw, lw, lh, 4)
+                ls = Image.frombuffer("RGBA", (lw, lh), raw[:raw_len], "raw", "BGRA", 0, 1)
                 ckey = None
 
             if rot != 0:
                 ls = _apply_layer_rotate(ls, rot)
 
-            if bpp == 4:
-                ls.set_alpha(opacity if opacity_en else 255)
-            else:
-                ls.set_colorkey(ckey)
-                ls.set_alpha(opacity if opacity_en else None)
+            dx = dst_x0 - rx0
+            dy = dst_y0 - ry0
+            # 先裁切到与当前 ROI 相交的可见子区域，减少局部刷新时的遮罩与混合像素量。
+            crop_x0 = max(0, -dx)
+            crop_y0 = max(0, -dy)
+            crop_x1 = min(ls.width, rw - dx)
+            crop_y1 = min(ls.height, rh - dy)
+            if crop_x0 >= crop_x1 or crop_y0 >= crop_y1:
+                continue
+            if (crop_x0, crop_y0, crop_x1, crop_y1) != (0, 0, ls.width, ls.height):
+                ls = ls.crop((crop_x0, crop_y0, crop_x1, crop_y1))
+                dx += crop_x0
+                dy += crop_y0
 
-            roi_surf.blit(ls, (dst_x0 - rx0, dst_y0 - ry0))
+            if bpp == 4:
+                alpha = ls.getchannel("A")
+                if eff_opacity < 255:
+                    alpha = alpha.point(self._get_alpha_scale_lut(eff_opacity))
+                roi_img.paste(ls, (dx, dy), alpha)
+            elif ckey is not None:
+                mask = self._build_colorkey_mask(ls, ckey, eff_opacity)
+                roi_img.paste(ls, (dx, dy), mask)
+            elif eff_opacity < 255:
+                roi_img.paste(ls, (dx, dy), Image.new("L", ls.size, eff_opacity))
+            else:
+                roi_img.paste(ls, (dx, dy))
 
         if w2m_en:
             self.w2m_count += 1
-            self._write_w2m(roi_surf, rw, rh)
+            self._write_w2m(roi_img, rw, rh)
 
         if lcm_en:
-            self._fb_surf.blit(roi_surf, (rx0, ry0))
-            _copy_surface_into(self._fb_surf, self.framebuffer, LCD_WIDTH, LCD_HEIGHT, 3)
+            self._fb_img.paste(roi_img, (rx0, ry0))
+            frame_bytes = self._fb_img.tobytes()
+            self.framebuffer[:] = frame_bytes
             self.frame_count += 1
 
             if self._dump_dir is not None or self._on_frame is not None:
-                frame_bytes = bytes(self.framebuffer)
                 if self._dump_dir is not None:
                     h = hash(frame_bytes)
                     if h != self._last_saved_hash:
                         self._last_saved_hash = h
                         self.saved_count += 1
-                        img = Image.frombytes("RGB", (LCD_WIDTH, LCD_HEIGHT), frame_bytes)
-                        img.save(self._dump_dir / f"frame_{self.saved_count:04d}.png")
+                        self._fb_img.save(self._dump_dir / f"frame_{self.saved_count:04d}.png")
                 if self._on_frame is not None:
                     self._on_frame(frame_bytes)
 

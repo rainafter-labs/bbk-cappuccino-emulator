@@ -192,7 +192,13 @@ def main(
                 if machine.sd_disk is not None:
                     machine.sd_disk.close()
 
-    from .ui.sdl_window import run_sdl_loop
+    try:
+        from .ui.sdl_window import run_sdl_loop
+    except ImportError as exc:
+        raise RuntimeError(
+            "GUI mode requires pygame-ce. Install it with `uv sync --extra gui` or `pip install mtk6235-emu[gui]`, "
+            "or pass `--headless`."
+        ) from exc
 
     return run_sdl_loop(
         machine,

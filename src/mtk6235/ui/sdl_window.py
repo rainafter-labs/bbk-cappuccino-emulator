@@ -172,10 +172,13 @@ def run_sdl_loop(
 
             if machine.lcd.frame_count != last_frame_count:
                 last_frame_count = machine.lcd.frame_count
+                fb_surf = pygame.image.frombuffer(
+                    machine.lcd.framebuffer, (LCD_WIDTH, LCD_HEIGHT), "RGB"
+                )
                 if scaled_surf is None:
-                    screen.blit(machine.lcd.fb_surface, (0, 0))
+                    screen.blit(fb_surf, (0, 0))
                 else:
-                    pygame.transform.scale(machine.lcd.fb_surface, (win_w, win_h), scaled_surf)
+                    pygame.transform.scale(fb_surf, (win_w, win_h), scaled_surf)
                     screen.blit(scaled_surf, (0, 0))
                 pygame.display.flip()
 

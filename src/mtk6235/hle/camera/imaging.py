@@ -4,7 +4,7 @@ import io
 
 from PIL import Image, ImageDraw
 
-_RGB565_MASKS = (0xF800, 0x07E0, 0x001F, 0)
+from ...mmio.lcd import rgb565_to_rgb_image, rgb_image_to_rgb565
 
 _COLOR_BARS = (
     (220, 220, 220),
@@ -68,55 +68,13 @@ def _crop_and_resize(img: Image.Image, target_w: int, target_h: int) -> Image.Im
 
 def image_to_rgb565(img: Image.Image) -> bytes:
     """Convert an RGB PIL Image into tightly packed little-endian RGB565 bytes."""
-    import pygame
-
-    rgb = img.convert("RGB")
-    w, h = rgb.size
-    src = pygame.image.frombuffer(rgb.tobytes(), (w, h), "RGB")
-    dst = pygame.Surface((w, h), 0, 16, _RGB565_MASKS)
-    dst.blit(src, (0, 0))
-    pitch = dst.get_pitch()
-    row_bytes = w * 2
-    with memoryview(dst.get_buffer()) as mv:
-        if pitch == row_bytes:
-            return bytes(mv[: row_bytes * h])
-        out = bytearray(row_bytes * h)
-        for y in range(h):
-            src_off = y * pitch
-            dst_off = y * row_bytes
-            out[dst_off : dst_off + row_bytes] = mv[src_off : src_off + row_bytes]
-        return bytes(out)
+    return rgb_image_to_rgb565(img)
 
 
 def rgb565_to_image(raw: bytes, width: int, height: int) -> Image.Image:
     """Decode little-endian RGB565 guest bytes into a PIL RGB Image."""
-    import pygame
-
     w, h = max(1, width), max(1, height)
-    expected = w * h * 2
-    buf = raw[:expected].ljust(expected, b"\x00")
-    surf16 = pygame.Surface((w, h), 0, 16, _RGB565_MASKS)
-    pitch = surf16.get_pitch()
-    row_bytes = w * 2
-    with memoryview(surf16.get_buffer()) as mv:
-        if pitch == row_bytes:
-            mv[:expected] = buf
-        else:
-            for y in range(h):
-                mv[y * pitch : y * pitch + row_bytes] = buf[y * row_bytes : (y + 1) * row_bytes]
-    rgb_surf = pygame.Surface((w, h), 0, 24, (0x0000FF, 0x00FF00, 0xFF0000, 0))
-    rgb_surf.blit(surf16, (0, 0))
-    rpitch = rgb_surf.get_pitch()
-    rrow = w * 3
-    with memoryview(rgb_surf.get_buffer()) as mv:
-        if rpitch == rrow:
-            rgb_bytes = bytes(mv[: rrow * h])
-        else:
-            out = bytearray(rrow * h)
-            for y in range(h):
-                out[y * rrow : (y + 1) * rrow] = mv[y * rpitch : y * rpitch + rrow]
-            rgb_bytes = bytes(out)
-    return Image.frombytes("RGB", (w, h), rgb_bytes)
+    return rgb565_to_rgb_image(raw, w, h)
 
 
 def _save_baseline_jpeg(img: Image.Image, quality: int, *, optimize: bool) -> bytes:

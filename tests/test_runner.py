@@ -79,6 +79,25 @@ def test_runner_module_does_not_import_pygame() -> None:
     assert "pygame" not in imported
 
 
+def test_headless_lcd_and_camera_imaging_do_not_import_pygame() -> None:
+    import subprocess
+    import sys
+
+    code = (
+        "import ctypes, sys; "
+        "from PIL import Image; "
+        "import mtk6235.mmio.lcd, mtk6235.hle.camera.imaging, mtk6235.server.bridges; "
+        "ram = ctypes.create_string_buffer(256 * 1024); "
+        "lcd = mtk6235.mmio.lcd.LcdDevice(ram); "
+        "raw = mtk6235.hle.camera.imaging.image_to_rgb565(Image.new('RGB', (16, 16), (255, 0, 0))); "
+        "img = mtk6235.hle.camera.imaging.rgb565_to_image(raw, 16, 16); "
+        "assert img.size == (16, 16); "
+        "assert 'pygame' not in sys.modules, list(sys.modules)"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"stdout={res.stdout!r}, stderr={res.stderr!r}"
+
+
 def test_runner_unthrottled_before_rtos_uses_frame_budget() -> None:
     clock = FakeClock(10.0)
     machine = FakeMachine(rtos_started=False, clock=clock, step_wall_s=0.005)
