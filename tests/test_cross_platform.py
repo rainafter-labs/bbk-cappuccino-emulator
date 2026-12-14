@@ -259,6 +259,20 @@ def test_audio_wav_slicing_without_ffmpeg_and_closed_temp_input(
     assert seen_payloads == [b"FAKE_MP3_PAYLOAD"]
 
 
+def test_factory_archive_failure_reports_tool_and_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(cmd: list[str], **_kw: object) -> None:
+        raise subprocess.CalledProcessError(1, cmd)
+
+    monkeypatch.setattr("mtk6235.storage.images.resolve_binary", lambda name, **_: name if name == "bsdtar" else None)
+    monkeypatch.setattr(subprocess, "check_call", fail)
+    with pytest.raises(ValueError, match=r"bsdtar.*1.*factory_config_dir"):
+        _extract_factory_archive(tmp_path / "factory.rar", tmp_path)
+    with zipfile.ZipFile(tmp_path / "factory.zip", "w") as archive:
+        archive.writestr("readme.txt", "demo")
+    with pytest.raises(ValueError, match="config/"):
+        _extract_factory_archive(tmp_path / "factory.zip", tmp_path)
+
+
 def test_storage_zip_rar_fallback_nfc_and_block_disk_error_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
