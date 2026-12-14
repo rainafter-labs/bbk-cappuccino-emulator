@@ -289,12 +289,62 @@ def _cmd_selftest(_args: argparse.Namespace) -> int:
     # 额外验证指令计数切片退出路径（NOP）。
     uc.emu_start(base + 8, base + 12, count=1)
 
+    import io
+    import sys
+
+    from PIL import Image
+    import unicorn as _uc_mod
+
+    from ..hle.camera.imaging import encode_jpeg, image_to_rgb565, rgb565_to_image
+
+    # 验证精简打包后的 Pillow 核心编解码（PNG/JPEG/WebP）与纯 Pillow RGB565 互转均可用且不触发 pygame 导入。
+    sample = Image.new("RGB", (16, 16), (248, 128, 32))
+    raw565 = image_to_rgb565(sample)
+    restored = rgb565_to_image(raw565, 16, 16)
+    if restored.size != (16, 16):
+        raise RuntimeError(f"RGB565 roundtrip size mismatch: {restored.size}")
+    for fmt in ("PNG", "WEBP"):
+        buf = io.BytesIO()
+        sample.save(buf, format=fmt)
+        with Image.open(io.BytesIO(buf.getvalue())) as decoded:
+            decoded.load()
+            if decoded.size != (16, 16):
+                raise RuntimeError(f"Pillow {fmt} roundtrip size mismatch: {decoded.size}")
+    jpg = encode_jpeg(sample)
+    with Image.open(io.BytesIO(jpg)) as decoded_jpg:
+        decoded_jpg.load()
+        if decoded_jpg.size != (16, 16):
+            raise RuntimeError(f"Pillow JPEG roundtrip size mismatch: {decoded_jpg.size}")
+    pygame_loaded = "pygame" in sys.modules
+
+    _arch_consts = (
+        ("arm", "UC_ARCH_ARM"),
+        ("arm64", "UC_ARCH_ARM64"),
+        ("x86", "UC_ARCH_X86"),
+        ("mips", "UC_ARCH_MIPS"),
+        ("sparc", "UC_ARCH_SPARC"),
+        ("m68k", "UC_ARCH_M68K"),
+        ("ppc", "UC_ARCH_PPC"),
+        ("riscv", "UC_ARCH_RISCV"),
+        ("s390x", "UC_ARCH_S390X"),
+        ("tricore", "UC_ARCH_TRICORE"),
+    )
+    unicorn_archs = [
+        name
+        for name, const_name in _arch_consts
+        if (const_val := getattr(_uc_mod, const_name, None)) is not None
+        and _uc_mod.uc_arch_supported(const_val)
+    ]
+
     _emit_json(
         {
             "ok": True,
             "op": "selftest",
             "windows_cfg_enabled": is_windows_cfg_enabled(),
             "unicorn_bkpt_trap": True,
+            "unicorn_archs": unicorn_archs,
+            "pillow_codecs_ok": True,
+            "pygame_loaded": pygame_loaded,
             "r0": r0_after,
         }
     )

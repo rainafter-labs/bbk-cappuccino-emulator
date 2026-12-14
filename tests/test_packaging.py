@@ -47,7 +47,7 @@ def test_sidecar_manifest_and_unicorn_archs() -> None:
         built_at="2026-12-07T00:00:00Z",
     )
     assert manifest == {
-        "version": "0.2.3",
+        "version": "0.2.4",
         "protocol": "1.0",
         "target_triple": "x86_64-unknown-linux-gnu",
         "unicorn_archs": ["arm", "arm64"],
@@ -80,6 +80,12 @@ def test_audit_bundle_dir_allows_clean_bundle_and_blocks_forbidden_assets(tmp_pa
         "backup.rar",
         "_internal/av/_core.abi3.so",
         "_internal/av.libs/libavcodec.so.63",
+        "_internal/pygame/surface.cpython-313-x86_64-linux-gnu.so",
+        "_internal/pygame_ce.libs/libSDL2-2.so.0",
+        "_internal/PIL/_avif.cpython-313-x86_64-linux-gnu.so",
+        "_internal/PIL/_imagingft.cpython-313-x86_64-linux-gnu.so",
+        "_internal/unicorn/lib/libunicorn.a",
+        "SOURCES/emulator.tar.gz",
     ]
     for rel in forbidden_samples:
         bad_dir = tmp_path / f"bad_{rel.replace('/', '_')}"
@@ -130,7 +136,7 @@ def test_release_workflow_matrix_and_gates() -> None:
     for triple in SUPPORTED_TARGET_TRIPLES:
         assert triple in wf_text, f"Missing target triple {triple} in release.yml"
     assert "fail-fast: false" in wf_text
-    assert "uv sync --frozen" in wf_text
+    assert "uv sync --frozen --no-dev --extra packaging" in wf_text
     assert "SHA256SUMS" in wf_text
     assert "MTK6235_FIRMWARE_DIR: /nonexistent" in wf_text
     assert "unsigned" in wf_text.lower()
@@ -146,9 +152,15 @@ def test_release_workflow_matrix_and_gates() -> None:
     assert "--no-cfg" in wf_text
     assert "--no-binary-package pyinstaller" in wf_text
     assert "uv run --frozen --no-sync python packaging/build_sidecar.py" in wf_text
+    assert "--unicorn-arch arm" in wf_text
+    assert "unicorn-*.tar.gz" in wf_text
 
-    # Ensure GPL-2.0-only exclusion of PyAV is encoded in sidecar.spec
+    # Ensure GPL-2.0-only exclusion of PyAV and slimming exclusions are encoded in sidecar.spec
     assert '"av"' in spec_text or "'av'" in spec_text
+    assert '"pygame"' in spec_text or "'pygame'" in spec_text
+    assert '"PIL._avif"' in spec_text
+    assert '"PIL._imagingft"' in spec_text
+    assert "MTK6235_UNICORN_LIB" in spec_text
     assert "unicorn" in spec_text
 
 

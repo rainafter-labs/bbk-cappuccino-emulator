@@ -80,16 +80,16 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Sync frozen packaging environment
+      - name: Sync frozen packaging environment (headless, no pygame-ce)
         if: runner.os != 'Windows'
-        run: uv sync --frozen --extra packaging
+        run: uv sync --frozen --no-dev --extra packaging
 
-      - name: Sync frozen packaging environment (Windows non-CFG bootloader)
+      - name: Sync frozen packaging environment (Windows non-CFG bootloader, no pygame-ce)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           # PyInstaller 预编译 Windows bootloader 默认启用 /guard:cf（CFG），
-          # 与 Unicorn 内部的 setjmp/longjmp 冲突并导致 0xC0000409（Unicorn #2281 / PyInstaller #9352）。
+          # 与 Unicorn 内部的 setjmp/longjmp 冲突并会导致 0xC0000409（Unicorn #2281 / PyInstaller #9352）。
           PYINSTALLER_COMPILE_BOOTLOADER: "1"
           PYINSTALLER_BOOTLOADER_WAF_ARGS: "--no-cfg"
           # 避免 windows-2022 默认 %TEMP% 含 8.3 短路径 RUNNER~1 导致 waf 计算相对路径失败。
@@ -97,22 +97,26 @@ jobs:
           TMP: ${{ runner.temp }}\pyi-tmp
         run: |
           New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
-          uv sync --frozen --extra packaging --no-binary-package pyinstaller --reinstall-package pyinstaller --no-cache
+          uv sync --frozen --no-dev --extra packaging --no-binary-package pyinstaller --reinstall-package pyinstaller --no-cache
 
-      - name: Install zstd (Linux)
+      - name: Install build tools (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y zstd
+          sudo apt-get install -y zstd cmake ninja-build
 
-      - name: Install zstd (macOS)
+      - name: Install build tools (macOS)
         if: runner.os == 'macOS'
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_ASK: "1"
         run: |
-          if ! command -v zstd >/dev/null 2>&1; then
-            brew install zstd
+          pkgs=()
+          command -v zstd >/dev/null 2>&1 || pkgs+=(zstd)
+          command -v cmake >/dev/null 2>&1 || pkgs+=(cmake)
+          command -v ninja >/dev/null 2>&1 || pkgs+=(ninja)
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            brew install "${pkgs[@]}"
           fi
 
       - name: Install zstd (Windows)
@@ -135,12 +139,13 @@ jobs:
           fi
           echo "version=${ver}" >> "$GITHUB_OUTPUT"
 
-      - name: Build, audit, smoke-test & pack sidecar
+      - name: Build, audit, smoke-test & pack slim ARM-only sidecar
         shell: bash
         run: |
           uv run --frozen --no-sync python packaging/build_sidecar.py \
             --version "${{ steps.meta.outputs.version }}" \
             --target-triple "${{ matrix.target }}" \
+            --unicorn-arch arm \
             --dist-dir dist
 
       - name: Upload sidecar bundle artifacts
@@ -149,6 +154,7 @@ jobs:
           name: sidecar-${{ matrix.target }}
           path: |
             dist/mtk6235-sidecar-*.tar.zst
+            dist/unicorn-*.tar.gz
             dist/*.sidecar.json
             dist/SHA256SUMS
           if-no-files-found: error
@@ -168,7 +174,18 @@ jobs:
         run: |
           mkdir -p release
           find artifacts -name 'mtk6235-sidecar-*.tar.zst' -exec mv {} release/ \;
-          cat artifacts/sidecar-*/SHA256SUMS | tr -d '\r' | sort -k2 > release/SHA256SUMS
+          # 各平台构建均使用同一锁定 Unicorn 源码包，汇总一份作为同页 Release 附件并校验一致性。
+          uc_first="$(find artifacts -name 'unicorn-*.tar.gz' | sort | head -n 1)"
+          test -n "$uc_first"
+          uc_sha="$(sha256sum "$uc_first" | awk '{print $1}')"
+          while IFS= read -r uc_file; do
+            test "$(sha256sum "$uc_file" | awk '{print $1}')" = "$uc_sha"
+          done < <(find artifacts -name 'unicorn-*.tar.gz' | sort)
+          cp "$uc_first" "release/$(basename "$uc_first")"
+          {
+            cat artifacts/sidecar-*/SHA256SUMS | tr -d '\r'
+            printf '%s  %s\n' "$uc_sha" "$(basename "$uc_first")"
+          } | sort -k2 > release/SHA256SUMS
           ls -la release/
           cat release/SHA256SUMS
 
@@ -177,11 +194,12 @@ jobs:
         with:
           files: |
             release/*.tar.zst
+            release/unicorn-*.tar.gz
             release/SHA256SUMS
           body: |
-            每个归档内的 `SOURCE.md` 说明构建方式，`SOURCES/` 提供对应源码与校验值，`THIRD-PARTY-NOTICES.md` 和 `LICENSES/` 提供第三方声明。
+            本 Release 页面随版提供 `Source code (zip)` / `Source code (tar.gz)` 与对应版本的 `unicorn-*.tar.gz` 源码包；每个归档内的 `SOURCE.md` 说明重建方式，`THIRD-PARTY-NOTICES.md` 和 `LICENSES/` 提供完整第三方声明。
 
-            `mtk6235-emu` 的 MT6235 **Sidecar（无头后端核心）** 预编译产物（`protocol_version = 1.0`）。
+            `mtk6235-emu` 的 MT6235 **Sidecar（无头后端核心）** 精简预编译产物（`protocol_version = 1.0`，单架构 ARM Unicorn，无 pygame/SDL2 依赖）。
 
             > **重要声明**：本发布包仅为供桌面端外壳程序通过标准输入输出协议调用的 **Sidecar 组件**，**并非可直接打开使用的完整模拟器**（不包含图形界面，也不包含任何固件 ROM、字库或用户数据镜像）。
 

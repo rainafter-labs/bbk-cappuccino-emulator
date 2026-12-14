@@ -69,15 +69,17 @@ wheels = [
 
 [[package]]
 name = "mtk6235-emu"
-version = "0.2.3"
+version = "0.2.4"
 source = { editable = "." }
 dependencies = [
     { name = "pillow" },
-    { name = "pygame-ce" },
     { name = "unicorn" },
 ]
 
 [package.optional-dependencies]
+gui = [
+    { name = "pygame-ce" },
+]
 packaging = [
     { name = "pyinstaller" },
 ]
@@ -87,6 +89,7 @@ pyav = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "pygame-ce" },
     { name = "pytest" },
 ]
 
@@ -94,14 +97,17 @@ dev = [
 requires-dist = [
     { name = "av", marker = "extra == 'pyav'", specifier = ">=14.0.0" },
     { name = "pillow", specifier = ">=13.0.0" },
-    { name = "pygame-ce", specifier = ">=2.5.8" },
+    { name = "pygame-ce", marker = "extra == 'gui'", specifier = ">=2.5.8" },
     { name = "pyinstaller", marker = "extra == 'packaging'", specifier = ">=6.10.0" },
     { name = "unicorn", specifier = ">=2.1.4" },
 ]
-provides-extras = ["pyav", "packaging"]
+provides-extras = ["gui", "pyav", "packaging"]
 
 [package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=9.2.0" }]
+dev = [
+    { name = "pygame-ce", specifier = ">=2.5.8" },
+    { name = "pytest", specifier = ">=9.2.0" },
+]
 
 [[package]]
 name = "packaging"

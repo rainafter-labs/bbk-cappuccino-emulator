@@ -1,6 +1,6 @@
 [project]
 name = "mtk6235-emu"
-version = "0.2.3"
+version = "0.2.4"
 description = "Unicorn ARM926 emulator for BBK i518B (MT6235B / MAUI)"
 authors = [
     { name = "IceTeacher", email = "Ice.Teacher@Outlook.com" }
@@ -13,16 +13,17 @@ classifiers = [
 ]
 dependencies = [
     "pillow>=13.0.0",
-    "pygame-ce>=2.5.8",
     "unicorn>=2.1.4",
 ]
 
 [project.optional-dependencies]
+gui = ["pygame-ce>=2.5.8"]
 pyav = ["av>=14.0.0"]
 packaging = ["pyinstaller>=6.10.0"]
 
 [dependency-groups]
 dev = [
+    "pygame-ce>=2.5.8",
     "pytest>=9.2.0",
 ]
 
