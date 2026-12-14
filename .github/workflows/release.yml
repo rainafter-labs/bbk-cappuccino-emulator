@@ -52,22 +52,27 @@ jobs:
             -v
 
   build:
-    name: Build ${{ matrix.target }}
+    name: Build ${{ matrix.name }}
     needs: test
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - name: linux-x64
             os: ubuntu-22.04
-          - target: aarch64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
+          - name: linux-arm64
             os: ubuntu-22.04-arm
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
-          - target: aarch64-apple-darwin
-            os: macos-15
-          - target: x86_64-pc-windows-msvc
+            targets: aarch64-unknown-linux-gnu
+          # Why: 合并 macOS arm64 与 x64 到单台容量更宽松的 macos-26 (Apple Silicon) runner，
+          # 原生构建 arm64 并通过 Rosetta 2 构建与冒烟校验 x64，减少排队并脱离即将下线的 Intel runner。
+          - name: macos (arm64 + x64)
+            artifact_name: macos
+            os: macos-26
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+          - name: windows-x64
             os: windows-2022
+            targets: x86_64-pc-windows-msvc
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -80,9 +85,27 @@ jobs:
         with:
           enable-cache: true
 
+      - name: Ensure Rosetta 2 on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          if ! /usr/bin/pgrep -q oahd && [ ! -f /Library/Apple/usr/share/rosetta/rosetta ]; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+
       - name: Sync frozen packaging environment (headless, no pygame-ce)
         if: runner.os != 'Windows'
         run: uv sync --frozen --no-dev --extra packaging
+
+      - name: Sync frozen macOS x86_64 packaging environment (Rosetta 2)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          uv python install cpython-3.13-macos-x86_64-none
+          UV_PROJECT_ENVIRONMENT=.venv-x64 uv sync --frozen --no-dev --extra packaging \
+            --python cpython-3.13-macos-x86_64-none \
+            --python-platform x86_64-apple-darwin
+          arch -x86_64 .venv-x64/bin/python -c "import platform; assert platform.machine() == 'x86_64', platform.machine()"
 
       - name: Sync frozen packaging environment (Windows non-CFG bootloader, no pygame-ce)
         if: runner.os == 'Windows'
@@ -142,21 +165,33 @@ jobs:
       - name: Build, audit, smoke-test & pack slim ARM-only sidecar
         shell: bash
         run: |
-          uv run --frozen --no-sync python packaging/build_sidecar.py \
-            --version "${{ steps.meta.outputs.version }}" \
-            --target-triple "${{ matrix.target }}" \
-            --unicorn-arch arm \
-            --dist-dir dist
+          for target in ${{ matrix.targets }}; do
+            echo "::group::Build sidecar ($target)"
+            if [ "${{ runner.os }}" = "macOS" ] && [ "$target" = "x86_64-apple-darwin" ]; then
+              arch -x86_64 .venv-x64/bin/python packaging/build_sidecar.py \
+                --version "${{ steps.meta.outputs.version }}" \
+                --target-triple "$target" \
+                --unicorn-arch arm \
+                --dist-dir "dist/${target}"
+            else
+              uv run --frozen --no-sync python packaging/build_sidecar.py \
+                --version "${{ steps.meta.outputs.version }}" \
+                --target-triple "$target" \
+                --unicorn-arch arm \
+                --dist-dir "dist/${target}"
+            fi
+            echo "::endgroup::"
+          done
 
       - name: Upload sidecar bundle artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: sidecar-${{ matrix.target }}
+          name: sidecar-${{ matrix.artifact_name || matrix.name }}
           path: |
-            dist/mtk6235-sidecar-*.tar.zst
-            dist/unicorn-*.tar.gz
-            dist/*.sidecar.json
-            dist/SHA256SUMS
+            dist/*/mtk6235-sidecar-*.tar.zst
+            dist/*/unicorn-*.tar.gz
+            dist/*/*.sidecar.json
+            dist/*/SHA256SUMS
           if-no-files-found: error
 
   release:
@@ -174,6 +209,7 @@ jobs:
         run: |
           mkdir -p release
           find artifacts -name 'mtk6235-sidecar-*.tar.zst' -exec mv {} release/ \;
+          test "$(find release -maxdepth 1 -name 'mtk6235-sidecar-*.tar.zst' | wc -l)" -eq 5
           # 各平台构建均使用同一锁定 Unicorn 源码包，汇总一份作为同页 Release 附件并校验一致性。
           uc_first="$(find artifacts -name 'unicorn-*.tar.gz' | sort | head -n 1)"
           test -n "$uc_first"
@@ -183,7 +219,7 @@ jobs:
           done < <(find artifacts -name 'unicorn-*.tar.gz' | sort)
           cp "$uc_first" "release/$(basename "$uc_first")"
           {
-            cat artifacts/sidecar-*/SHA256SUMS | tr -d '\r'
+            find artifacts -name 'SHA256SUMS' -exec cat {} + | tr -d '\r'
             printf '%s  %s\n' "$uc_sha" "$(basename "$uc_first")"
           } | sort -k2 > release/SHA256SUMS
           ls -la release/

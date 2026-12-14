@@ -47,7 +47,7 @@ def test_sidecar_manifest_and_unicorn_archs() -> None:
         built_at="2026-12-07T00:00:00Z",
     )
     assert manifest == {
-        "version": "0.2.4",
+        "version": "0.2.5",
         "protocol": "1.0",
         "target_triple": "x86_64-unknown-linux-gnu",
         "unicorn_archs": ["arm", "arm64"],
@@ -141,7 +141,11 @@ def test_release_workflow_matrix_and_gates() -> None:
     assert "MTK6235_FIRMWARE_DIR: /nonexistent" in wf_text
     assert "unsigned" in wf_text.lower()
     assert "macos-14" not in wf_text
-    assert "macos-15" in wf_text
+    assert "macos-15-intel" not in wf_text
+    assert "macos-26" in wf_text
+    assert "install-rosetta" in wf_text
+    assert "arch -x86_64" in wf_text
+    assert "cpython-3.13-macos-x86_64-none" in wf_text
     assert "actions/checkout@v7" in wf_text
     assert "actions/upload-artifact@v7" in wf_text
     assert "actions/download-artifact@v8" in wf_text
@@ -194,3 +198,15 @@ def test_verify_windows_pe_no_cfg_accepts_non_cfg_and_rejects_cfg(tmp_path: Path
     bad_exe.write_bytes(b"\x7fELF" + b"\x00" * 64)
     with pytest.raises(ValueError, match="Not a valid PE file"):
         verify_windows_pe_no_cfg(bad_exe)
+
+
+def test_detect_unicorn_archs_from_lib_via_subprocess() -> None:
+    import unicorn
+
+    lib_dir = Path(unicorn.__file__).resolve().parent / "lib"
+    lib_name = _build_sidecar.unicorn_library_filename(_build_sidecar.detect_target_triple())
+    lib_path = lib_dir / lib_name
+    if not lib_path.is_file():
+        pytest.skip(f"Unicorn shared library not found at {lib_path}")
+    archs = _build_sidecar.detect_unicorn_archs_from_lib(lib_path)
+    assert "arm" in archs

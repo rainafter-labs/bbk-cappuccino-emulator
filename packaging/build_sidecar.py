@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
-import ctypes
 from datetime import datetime, timezone
 import hashlib
 import importlib
@@ -136,18 +135,53 @@ def detect_unicorn_archs() -> list[str]:
 
 
 def detect_unicorn_archs_from_lib(lib_path: Path) -> list[str]:
-    """直接加载指定 Unicorn 动态库并探测其启用的 CPU 架构列表。"""
-    unicorn_const = importlib.import_module("unicorn.unicorn_const")
-    lib = ctypes.CDLL(str(lib_path))
-    fn = lib.uc_arch_supported
-    fn.argtypes = [ctypes.c_int32]
-    fn.restype = ctypes.c_bool
-    supported: list[str] = []
-    for name, const_name in _UNICORN_ARCH_CONSTS:
-        const_val = getattr(unicorn_const, const_name, None)
-        if const_val is not None and fn(const_val):
-            supported.append(name)
-    return supported
+    """在独立子进程中加载指定 Unicorn 动态库并探测启用的 CPU 架构，避免 Windows 残留 DLL 文件锁。"""
+    probe_code = (
+        "import ctypes, json, sys, unicorn.unicorn_const as uc; "
+        f"consts = {_UNICORN_ARCH_CONSTS!r}; "
+        "lib = ctypes.CDLL(sys.argv[1]); "
+        "fn = lib.uc_arch_supported; "
+        "fn.argtypes = [ctypes.c_int32]; "
+        "fn.restype = ctypes.c_bool; "
+        "print(json.dumps([n for n, c in consts if (v := getattr(uc, c, None)) is not None and fn(v)]))"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", probe_code, str(lib_path)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"无法探测 Unicorn 动态库架构 {lib_path} (rc={res.returncode}): {res.stderr.strip()}"
+        )
+    return list(json.loads(res.stdout.strip()))
+
+
+def verify_macos_macho_arch(binary_path: Path, target_triple: str, *, require_thin: bool = False) -> None:
+    """校验 macOS Mach-O 二进制包含目标平台架构，防止 Rosetta 交叉构建误打包错位架构。"""
+    if not binary_path.is_file():
+        raise FileNotFoundError(f"Mach-O binary not found: {binary_path}")
+    expected_arch = "arm64" if target_triple.startswith("aarch64-") else "x86_64"
+    lipo_bin = resolve_binary("lipo")
+    if lipo_bin is None:
+        return
+    res = subprocess.run(
+        [lipo_bin, "-archs", str(binary_path)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"无法读取 Mach-O 架构 {binary_path}: {res.stderr.strip()}")
+    archs = res.stdout.strip().split()
+    if require_thin:
+        if archs != [expected_arch]:
+            raise RuntimeError(f"Mach-O 单架构校验失败 {binary_path}: 期望 [{expected_arch!r}]，实际 {archs!r}")
+    elif expected_arch not in archs:
+        raise RuntimeError(f"Mach-O 架构不匹配 {binary_path}: 期望包含 {expected_arch!r}，实际 {archs!r}")
 
 
 def unicorn_library_filename(target_triple: str) -> str:
@@ -533,11 +567,8 @@ def build_sidecar(
     if not spec_path.is_file():
         raise FileNotFoundError(f"PyInstaller spec not found: {spec_path}")
 
-    pyinstaller_bin = resolve_binary("pyinstaller")
-    if pyinstaller_bin is not None:
-        base_cmd = [pyinstaller_bin]
-    else:
-        base_cmd = [sys.executable, "-m", "PyInstaller"]
+    # 始终使用当前解释器运行 PyInstaller，确保 Rosetta x86_64 或隔离 venv 不会误调其他环境的 pyinstaller。
+    base_cmd = [sys.executable, "-m", "PyInstaller"]
 
     dist_dir.mkdir(parents=True, exist_ok=True)
     archive_stem = f"mtk6235-sidecar-{version}-{target_triple}"
@@ -548,7 +579,7 @@ def build_sidecar(
     # 先拉取并校验 Unicorn 上游源码包（复用于单架构编译与 Release 独立源码附件）。
     _, _, _, unicorn_sdist = ensure_unicorn_sdist(ROOT_DIR, dist_dir)
 
-    with tempfile.TemporaryDirectory(prefix="mtk6235_pyi_") as td:
+    with tempfile.TemporaryDirectory(prefix="mtk6235_pyi_", ignore_cleanup_errors=True) as td:
         tmp_root = Path(td)
         tmp_dist = tmp_root / "dist"
         tmp_work = tmp_root / "work"
@@ -593,10 +624,18 @@ def build_sidecar(
         )
 
         is_windows_target = "windows" in target_triple or os.name == "nt"
+        is_macos_target = "apple-darwin" in target_triple
         exe_name = "mtk6235-sidecar.exe" if is_windows_target else "mtk6235-sidecar"
         exe_path = bundle_dir / exe_name
         if is_windows_target:
             verify_windows_pe_no_cfg(exe_path)
+        elif is_macos_target and sys.platform == "darwin":
+            verify_macos_macho_arch(exe_path, target_triple)
+            verify_macos_macho_arch(
+                bundle_dir / "_internal" / "unicorn" / "lib" / unicorn_library_filename(target_triple),
+                target_triple,
+                require_thin=True,
+            )
 
         if not skip_smoke:
             selftest_payload = smoke_test_bundle(
