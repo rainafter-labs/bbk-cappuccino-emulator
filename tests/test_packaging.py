@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import os
+import struct
 import subprocess
 import sys
 import tarfile
@@ -28,6 +29,8 @@ build_sidecar_manifest = _build_sidecar.build_sidecar_manifest
 detect_unicorn_archs = _build_sidecar.detect_unicorn_archs
 get_package_version = _build_sidecar.get_package_version
 pack_tar_zst = _build_sidecar.pack_tar_zst
+read_pe_dll_characteristics = _build_sidecar.read_pe_dll_characteristics
+verify_windows_pe_no_cfg = _build_sidecar.verify_windows_pe_no_cfg
 write_sha256sums = _build_sidecar.write_sha256sums
 
 
@@ -139,7 +142,43 @@ def test_release_workflow_matrix_and_gates() -> None:
     assert "astral-sh/setup-uv@v10.4.2" in wf_text
     assert "softprops/action-gh-release@v3" in wf_text
     assert "shell: bash" in wf_text
+    assert "PYINSTALLER_COMPILE_BOOTLOADER" in wf_text
+    assert "--no-cfg" in wf_text
+    assert "--no-binary-package pyinstaller" in wf_text
+    assert "uv run --frozen --no-sync python packaging/build_sidecar.py" in wf_text
 
     # Ensure GPL-2.0-only exclusion of PyAV is encoded in sidecar.spec
     assert '"av"' in spec_text or "'av'" in spec_text
     assert "unicorn" in spec_text
+
+
+def _make_minimal_pe64(dll_characteristics: int) -> bytes:
+    pe_offset = 0x80
+    opt_size = 0xF0
+    buf = bytearray(pe_offset + 24 + opt_size)
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, pe_offset)
+    buf[pe_offset : pe_offset + 4] = b"PE\x00\x00"
+    struct.pack_into("<H", buf, pe_offset + 20, opt_size)
+    opt_offset = pe_offset + 24
+    struct.pack_into("<H", buf, opt_offset, 0x20B)  # PE32+
+    struct.pack_into("<H", buf, opt_offset + 70, dll_characteristics)
+    return bytes(buf)
+
+
+def test_verify_windows_pe_no_cfg_accepts_non_cfg_and_rejects_cfg(tmp_path: Path) -> None:
+    clean_exe = tmp_path / "mtk6235-sidecar-nocfg.exe"
+    clean_exe.write_bytes(_make_minimal_pe64(0x8160))
+    assert read_pe_dll_characteristics(clean_exe) == 0x8160
+    verify_windows_pe_no_cfg(clean_exe)
+
+    cfg_exe = tmp_path / "mtk6235-sidecar-cfg.exe"
+    cfg_exe.write_bytes(_make_minimal_pe64(0xC160))
+    assert read_pe_dll_characteristics(cfg_exe) == 0xC160
+    with pytest.raises(RuntimeError, match="Control Flow Guard"):
+        verify_windows_pe_no_cfg(cfg_exe)
+
+    bad_exe = tmp_path / "not-pe.exe"
+    bad_exe.write_bytes(b"\x7fELF" + b"\x00" * 64)
+    with pytest.raises(ValueError, match="Not a valid PE file"):
+        verify_windows_pe_no_cfg(bad_exe)

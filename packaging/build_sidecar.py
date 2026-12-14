@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import struct
 import subprocess
 import sys
 import tarfile
@@ -51,6 +52,9 @@ _FORBIDDEN_EXACT_NAMES = frozenset(
     }
 )
 _FORBIDDEN_SUFFIXES = (".sym", ".img", ".rar")
+IMAGE_DLLCHARACTERISTICS_GUARD_CF = 0x4000
+_PE32_MAGIC = 0x10B
+_PE32PLUS_MAGIC = 0x20B
 _UNICORN_ARCH_CONSTS = (
     ("arm", "UC_ARCH_ARM"),
     ("arm64", "UC_ARCH_ARM64"),
@@ -178,6 +182,38 @@ def audit_bundle_dir(bundle_dir: Path) -> list[str]:
     return violations
 
 
+def read_pe_dll_characteristics(exe_path: Path) -> int:
+    """读取 Windows PE 可执行文件的 OptionalHeader.DllCharacteristics 字段。"""
+    data = exe_path.read_bytes()
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        raise ValueError(f"Not a valid PE file (missing MZ header): {exe_path}")
+    pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe_offset + 24 > len(data) or data[pe_offset : pe_offset + 4] != b"PE\x00\x00":
+        raise ValueError(f"Not a valid PE file (missing PE signature): {exe_path}")
+    opt_offset = pe_offset + 24
+    opt_size = struct.unpack_from("<H", data, pe_offset + 20)[0]
+    if opt_size < 72 or opt_offset + 72 > len(data):
+        raise ValueError(f"PE OptionalHeader too small ({opt_size} bytes): {exe_path}")
+    magic = struct.unpack_from("<H", data, opt_offset)[0]
+    if magic not in (_PE32_MAGIC, _PE32PLUS_MAGIC):
+        raise ValueError(f"Unsupported PE OptionalHeader magic 0x{magic:x}: {exe_path}")
+    return int(struct.unpack_from("<H", data, opt_offset + 70)[0])
+
+
+def verify_windows_pe_no_cfg(exe_path: Path) -> None:
+    """校验 Windows Sidecar 可执行文件未启用 Control Flow Guard (GUARD_CF)。"""
+    if not exe_path.is_file():
+        raise FileNotFoundError(f"Packaged executable not found: {exe_path}")
+    dll_chars = read_pe_dll_characteristics(exe_path)
+    if dll_chars & IMAGE_DLLCHARACTERISTICS_GUARD_CF:
+        raise RuntimeError(
+            f"Windows Sidecar 可执行文件启用了 Control Flow Guard (DllCharacteristics=0x{dll_chars:04x})，"
+            "与 Unicorn 的 setjmp/longjmp 冲突并会导致 0xC0000409 崩溃。"
+            "请设置 PYINSTALLER_COMPILE_BOOTLOADER=1 与 PYINSTALLER_BOOTLOADER_WAF_ARGS=--no-cfg，"
+            "并使用 --no-binary-package pyinstaller --reinstall-package pyinstaller 重建 bootloader。"
+        )
+
+
 def _compress_tar_to_zst(tar_path: Path, archive_path: Path) -> None:
     zstd_cli = resolve_binary("zstd")
     if zstd_cli is not None:
@@ -293,6 +329,27 @@ def smoke_test_bundle(exe_path: Path, *, expected_protocol: str = PROTOCOL_VERSI
         if res.returncode != 0:
             raise RuntimeError(f"Tool subcommand {sub_args} failed ({res.returncode}): {res.stderr}")
 
+    selftest_res = subprocess.run(
+        [str(exe_path), "selftest", "--json"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if selftest_res.returncode != 0:
+        raise RuntimeError(
+            f"Sidecar Unicorn selftest failed (rc={selftest_res.returncode}): "
+            f"stdout={selftest_res.stdout!r}, stderr={selftest_res.stderr!r}"
+        )
+    try:
+        selftest_payload = json.loads(selftest_res.stdout.strip())
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"Invalid JSON from sidecar selftest: {selftest_res.stdout!r}; stderr={selftest_res.stderr!r}"
+        ) from exc
+    if not selftest_payload.get("ok") or not selftest_payload.get("unicorn_bkpt_trap"):
+        raise RuntimeError(f"Unexpected sidecar selftest result: {selftest_payload!r}")
+
 
 def build_sidecar(
     *,
@@ -356,9 +413,13 @@ def build_sidecar(
         if violations:
             raise RuntimeError(f"Bundle audit failed; forbidden files detected: {violations}")
 
-        exe_name = "mtk6235-sidecar.exe" if ("windows" in target_triple or os.name == "nt") else "mtk6235-sidecar"
+        is_windows_target = "windows" in target_triple or os.name == "nt"
+        exe_name = "mtk6235-sidecar.exe" if is_windows_target else "mtk6235-sidecar"
+        exe_path = bundle_dir / exe_name
+        if is_windows_target:
+            verify_windows_pe_no_cfg(exe_path)
         if not skip_smoke:
-            smoke_test_bundle(bundle_dir / exe_name, expected_protocol=PROTOCOL_VERSION)
+            smoke_test_bundle(exe_path, expected_protocol=PROTOCOL_VERSION)
 
         pack_tar_zst(bundle_dir, archive_path, root_name=archive_stem)
         write_sha256sums([archive_path], sums_path)

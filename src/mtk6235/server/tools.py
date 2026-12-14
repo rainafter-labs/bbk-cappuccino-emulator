@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import Any
 from ..config.loader import load_config
 from ..firmware.loader import load_firmware_images, resolve_factory_archive
 from ..firmware.symbols import SymbolTable
+from ..platform import ensure_unicorn_windows_cfg_compatible, is_windows_cfg_enabled
 from ..storage.disks import VirtualBlockDisk
 from ..storage.fat16 import (
     SECTOR_SIZE,
@@ -254,6 +256,51 @@ def _cmd_firmware_probe(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_selftest(_args: argparse.Namespace) -> int:
+    """不依赖私有固件，自检 Windows CFG 状态及 Unicorn ARM926 BKPT/emu_stop 控制流退出路径。"""
+    ensure_unicorn_windows_cfg_compatible()
+
+    from unicorn import UC_ARCH_ARM, UC_HOOK_INTR, UC_MODE_ARM, Uc
+    from unicorn.arm_const import UC_ARM_REG_R0, UC_CPU_ARM_926
+
+    uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+    uc.ctl_set_cpu_model(UC_CPU_ARM_926)
+    base = 0x10000
+    uc.mem_map(base, 0x1000)
+    # MOV R0, #42 ; BKPT #0 ; NOP
+    code = struct.pack("<III", 0xE3A0002A, 0xE1200070, 0xE1A00000)
+    uc.mem_write(base, code)
+
+    hook_hits: list[tuple[int, int]] = []
+
+    def _on_intr(emu: Uc, intno: int, _user_data: object) -> None:
+        r0_before = int(emu.reg_read(UC_ARM_REG_R0))
+        hook_hits.append((int(intno), r0_before))
+        emu.reg_write(UC_ARM_REG_R0, r0_before + 1)
+        # 触发 Unicorn 内部 cpu_loop_exit -> setjmp/longjmp 路径，直接暴露 Windows CFG 冲突。
+        emu.emu_stop()
+
+    uc.hook_add(UC_HOOK_INTR, _on_intr)
+    uc.emu_start(base, base + len(code), count=16)
+    r0_after = int(uc.reg_read(UC_ARM_REG_R0))
+    if len(hook_hits) != 1 or hook_hits[0][1] != 42 or r0_after != 43:
+        raise RuntimeError(f"Unicorn BKPT trap selftest failed: hits={hook_hits!r}, r0={r0_after}")
+
+    # 额外验证指令计数切片退出路径（NOP）。
+    uc.emu_start(base + 8, base + 12, count=1)
+
+    _emit_json(
+        {
+            "ok": True,
+            "op": "selftest",
+            "windows_cfg_enabled": is_windows_cfg_enabled(),
+            "unicorn_bkpt_trap": True,
+            "r0": r0_after,
+        }
+    )
+    return 0
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mtk6235-sidecar",
@@ -306,6 +353,14 @@ def _build_parser() -> argparse.ArgumentParser:
     fw_probe.add_argument("--json", action="store_true", help="Emit JSON output (default)")
     fw_probe.set_defaults(handler=_cmd_firmware_probe)
 
+    # selftest
+    selftest_parser = top_sub.add_parser(
+        "selftest",
+        help="Run firmware-free Unicorn ARM926 execution and Windows CFG compatibility self-test",
+    )
+    selftest_parser.add_argument("--json", action="store_true", help="Emit JSON output (default)")
+    selftest_parser.set_defaults(handler=_cmd_selftest)
+
     return parser
 
 
@@ -318,7 +373,8 @@ def run_tools_cli(argv: Sequence[str]) -> int:
         code = exc.code
         return 0 if code is None else int(code)
 
-    op_name = f"{args.group}.{getattr(args, 'sd_op', None) or getattr(args, 'fw_op', '')}"
+    sub_op = getattr(args, "sd_op", None) or getattr(args, "fw_op", None)
+    op_name = f"{args.group}.{sub_op}" if sub_op else str(args.group)
     try:
         return int(args.handler(args))
     except Exception as exc:

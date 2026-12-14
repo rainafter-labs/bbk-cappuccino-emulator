@@ -259,7 +259,7 @@ def test_firmware_probe_synthetic_valid_and_invalid_cases(
 
 
 def test_sidecar_tools_cli_help_subcommands() -> None:
-    for sub_args in (["sd", "--help"], ["firmware", "probe", "--help"]):
+    for sub_args in (["sd", "--help"], ["firmware", "probe", "--help"], ["selftest", "--help"]):
         proc = subprocess.run(
             [sys.executable, "-m", "mtk6235.server", *sub_args],
             capture_output=True,
@@ -268,3 +268,27 @@ def test_sidecar_tools_cli_help_subcommands() -> None:
             check=False,
         )
         assert proc.returncode == 0, proc.stderr
+
+
+def test_sidecar_selftest_exercises_unicorn_bkpt_and_reports_json(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rc, res = _run_tool_json(capsys, ["selftest", "--json"])
+    assert rc == 0
+    assert res["ok"] is True
+    assert res["op"] == "selftest"
+    assert res["unicorn_bkpt_trap"] is True
+    assert res["r0"] == 43
+    assert res["windows_cfg_enabled"] is False
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "mtk6235.server", "selftest", "--json"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    cli_res = json.loads(proc.stdout.strip())
+    assert cli_res["ok"] is True
+    assert cli_res["unicorn_bkpt_trap"] is True

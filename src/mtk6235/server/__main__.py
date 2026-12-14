@@ -53,18 +53,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Unsupported sidecar protocol: {proto!r} (expected 'stdio')", file=sys.stderr)
         return 2
 
-    if args and args[0] in ("sd", "firmware"):
+    if args and args[0] in ("sd", "firmware", "selftest"):
         from .tools import run_tools_cli
 
         return run_tools_cli(args)
 
     if not args or args[0] in ("-h", "--help"):
         print(
-            "usage: mtk6235-sidecar (--protocol stdio | sd ... | firmware ...)\n"
+            "usage: mtk6235-sidecar (--protocol stdio | sd ... | firmware ... | selftest)\n"
             "commands:\n"
             "  --protocol stdio        Run binary stdio sidecar server\n"
             "  sd {create,export,import}  Offline FAT16 SD card image utilities\n"
-            "  firmware probe          Validate and inspect a firmware directory",
+            "  firmware probe          Validate and inspect a firmware directory\n"
+            "  selftest                Run firmware-free Unicorn ARM926 & CFG self-test",
             file=sys.stderr,
         )
         return 0 if args else 2

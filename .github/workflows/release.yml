@@ -81,7 +81,18 @@ jobs:
           enable-cache: true
 
       - name: Sync frozen packaging environment
+        if: runner.os != 'Windows'
         run: uv sync --frozen --extra packaging
+
+      - name: Sync frozen packaging environment (Windows non-CFG bootloader)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          # PyInstaller 预编译 Windows bootloader 默认启用 /guard:cf（CFG），
+          # 与 Unicorn 内部的 setjmp/longjmp 冲突并导致 0xC0000409（Unicorn #2281 / PyInstaller #9352）。
+          PYINSTALLER_COMPILE_BOOTLOADER: "1"
+          PYINSTALLER_BOOTLOADER_WAF_ARGS: "--no-cfg"
+        run: uv sync --frozen --extra packaging --no-binary-package pyinstaller --reinstall-package pyinstaller --no-cache
 
       - name: Install zstd (Linux)
         if: runner.os == 'Linux'
@@ -122,7 +133,7 @@ jobs:
       - name: Build, audit, smoke-test & pack sidecar
         shell: bash
         run: |
-          uv run --frozen --extra packaging python packaging/build_sidecar.py \
+          uv run --frozen --no-sync python packaging/build_sidecar.py \
             --version "${{ steps.meta.outputs.version }}" \
             --target-triple "${{ matrix.target }}" \
             --dist-dir dist

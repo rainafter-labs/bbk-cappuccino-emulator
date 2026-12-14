@@ -269,6 +269,7 @@ bbk_i518_pack/
 
 - **macOS**：使用实时 AVFoundation 摄像头采集时，请在系统设置中为终端或 IDE 授予“相机”权限；`Cmd+Q` 可安全退出模拟器窗口。
 - **Windows**：`Alt+F4` 关闭窗口而不会误触发手机 `POWER` 键；后台调用 `ffmpeg`、`fluidsynth`、`7z`、`unrar` 时已屏蔽控制台黑框弹出。
+- **Windows Sidecar 与控制流保护（CFG）**：Unicorn 的内部 `setjmp`/`longjmp` 与 Windows CFG 冲突（[Unicorn #2281](https://github.com/unicorn-engine/unicorn/issues/2281) / [PyInstaller #9352](https://github.com/pyinstaller/pyinstaller/issues/9352)），历史 v0.2.1/v0.2.2 预编译包因此会在真实固件首帧前以 `0xC0000409` 退出。当前构建流程已改用 `--no-cfg` 编译无 CFG 的 PyInstaller bootloader 并加入 PE 头与 `selftest` 双门禁，可在 Windows 10/11 默认系统保护下正常运行；若系统安全策略被手动强制覆盖开启 CFG，启动时会给出明确错误提示。
 
 ## 键位映射
 

@@ -503,3 +503,25 @@ def test_network_bridge_udp_connreset_resilience_and_shutdown_before_close() -> 
 
     # Also ensure shutdown() on bridge shuts down proxy/sockets cleanly
     bridge.shutdown()
+
+
+def test_windows_cfg_detection_and_unicorn_guard() -> None:
+    from mtk6235.platform import (
+        ensure_unicorn_windows_cfg_compatible,
+        is_windows_cfg_enabled,
+    )
+
+    # 非 Windows 平台始终跳过 CFG 检查
+    assert is_windows_cfg_enabled(platform="linux", query_policy=lambda: 0x1) is False
+    assert is_windows_cfg_enabled(platform="darwin", query_policy=lambda: 0x1) is False
+    ensure_unicorn_windows_cfg_compatible(platform="linux", query_policy=lambda: 0x1)
+
+    # Windows 下未开启 CFG（Flags=0 或查询失败）应放行
+    assert is_windows_cfg_enabled(platform="win32", query_policy=lambda: 0x0) is False
+    assert is_windows_cfg_enabled(platform="win32", query_policy=lambda: None) is False
+    ensure_unicorn_windows_cfg_compatible(platform="win32", query_policy=lambda: 0x0)
+
+    # Windows 下启用了 CFG（bit0=1）必须明确报错提示
+    assert is_windows_cfg_enabled(platform="win32", query_policy=lambda: 0x1) is True
+    with pytest.raises(RuntimeError, match="0xC0000409"):
+        ensure_unicorn_windows_cfg_compatible(platform="win32", query_policy=lambda: 0x1)

@@ -34,6 +34,7 @@ from ..mmio.lcd import LcdDevice
 from ..mmio.sim import SimDevice
 from ..mmio.system import create_system_devices
 from ..mmio.timer import GptDevice, RtcDevice, TdmaBaseDevice
+from ..platform import ensure_unicorn_windows_cfg_compatible
 from ..storage.disks import VirtualBlockDisk, VirtualNandDisk
 from ..storage.fat16 import read_fat16_file_from_disk
 from ..storage.images import build_nand_fat_image, build_sd_fat_image
@@ -186,6 +187,7 @@ class MT6235Machine:
             if resolved_sd.exists():
                 self.sd_disk = VirtualBlockDisk(resolved_sd)
 
+        ensure_unicorn_windows_cfg_compatible()
         self.uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
         self.uc.ctl_set_cpu_model(UC_CPU_ARM_926)
 

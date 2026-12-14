@@ -174,8 +174,11 @@ def write_bundle(root: Path, bundle: Path, commit: str) -> None:
         f"# Sidecar 源码\n\n模拟器提交 {commit}（GPL-2.0-only）。SOURCES/emulator.tar.gz 包含源代码、"
         "构建脚本及依赖锁。SOURCES 同时提供 Unicorn、pygame-ce 及随包收集的 FluidSynth、"
         "libsndfile、mpg123 的对应源码，校验值见 SHA256SUMS。版本与许可见 THIRD-PARTY-NOTICES.md。\n\n"
-        "在原平台检出该提交，或解压 emulator.tar.gz 后将源码提交到本地 Git 仓库。安装 uv 和 zstd，运行 "
-        "`uv run --frozen --extra packaging python packaging/build_sidecar.py`。"
+        "在原平台检出该提交，或解压 emulator.tar.gz 后将源码提交到本地 Git 仓库。安装 uv 和 zstd，"
+        "Windows 平台先设置 PYINSTALLER_COMPILE_BOOTLOADER=1 与 PYINSTALLER_BOOTLOADER_WAF_ARGS=--no-cfg"
+        "并执行 `uv sync --frozen --extra packaging --no-binary-package pyinstaller --reinstall-package pyinstaller --no-cache`"
+        "以编译无 CFG 的 PyInstaller bootloader，再运行 `uv run --frozen --no-sync python packaging/build_sidecar.py`"
+        "（Linux/macOS 可直接运行 `uv run --frozen --extra packaging python packaging/build_sidecar.py`）。"
         "将上游源码包放入 BBK_SOURCE_CACHE 指定的目录即可离线读取。"
         "可自行替换 _internal 下的兼容动态库，或用修改后的源码重建。\n", encoding="utf-8")
     verify_bundle(bundle)

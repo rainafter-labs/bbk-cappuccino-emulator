@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import shutil
 import ssl
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -327,3 +328,60 @@ def configure_console_io() -> None:
                 stream.reconfigure(errors="replace")
             except Exception:
                 pass
+
+
+_PROCESS_CONTROL_FLOW_GUARD_POLICY = 7
+_CFG_ENABLE_MASK = 0x1
+
+
+def _query_windows_cfg_policy_flags() -> int | None:
+    """查询当前 Windows 进程的 ProcessControlFlowGuardPolicy.Flags；不可用时返回 None。"""
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+    kernel32 = getattr(windll, "kernel32", None)
+    get_policy = getattr(kernel32, "GetProcessMitigationPolicy", None)
+    if get_policy is None:
+        return None
+    flags = ctypes.c_uint32(0)
+    ok = get_policy(
+        ctypes.c_void_p(-1),
+        _PROCESS_CONTROL_FLOW_GUARD_POLICY,
+        ctypes.byref(flags),
+        ctypes.sizeof(flags),
+    )
+    if not ok:
+        return None
+    return int(flags.value)
+
+
+def is_windows_cfg_enabled(
+    *,
+    platform: str | None = None,
+    query_policy: Callable[[], int | None] | None = None,
+) -> bool:
+    """检测当前进程是否启用了 Windows Control Flow Guard (CFG)。"""
+    if not is_windows(platform):
+        return False
+    reader = _query_windows_cfg_policy_flags if query_policy is None else query_policy
+    try:
+        flags = reader()
+    except Exception:
+        return False
+    return flags is not None and bool(flags & _CFG_ENABLE_MASK)
+
+
+def ensure_unicorn_windows_cfg_compatible(
+    *,
+    platform: str | None = None,
+    query_policy: Callable[[], int | None] | None = None,
+) -> None:
+    """在启动 Unicorn 前校验 Windows CFG 状态，避免无提示触发 0xC0000409 崩溃。"""
+    if not is_windows_cfg_enabled(platform=platform, query_policy=query_policy):
+        return
+    raise RuntimeError(
+        "当前进程已启用 Windows 控制流保护（CFG），与 Unicorn 引擎内部 setjmp/longjmp 不兼容，"
+        "继续运行会触发 0xC0000409 (FAST_FAIL_INVALID_SET_OF_CONTEXT) 崩溃。"
+        "若使用打包版 Sidecar，请确认采用无 CFG bootloader 构建（--no-cfg）；"
+        "若仍触发，请检查 Windows 安全中心「应用和浏览器控制 → 漏洞利用保护」是否强制覆盖开启了 CFG。"
+    )
