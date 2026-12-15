@@ -43,6 +43,23 @@ def resolve_symbols_path(fw_dir: Path, configured: str | None = None) -> Path:
     return matches[0]
 
 
+def resolve_factory_config_dir(fw_dir: Path | None) -> Path | None:
+    """Auto-discover a pre-extracted `config/` directory inside `fw_dir`."""
+    if fw_dir is None or not fw_dir.is_dir():
+        return None
+    direct = fw_dir / "config"
+    candidates: list[Path] = [direct] if direct.is_dir() else []
+    if not candidates:
+        candidates = sorted(
+            (p for p in fw_dir.iterdir() if p.is_dir() and p.name.lower() == "config"),
+            key=lambda p: p.name,
+        )
+    for cand in candidates:
+        if any(p.is_file() for p in cand.rglob("*")):
+            return cand
+    return None
+
+
 def resolve_factory_archive(fw_dir: Path | None) -> Path | None:
     """Best-effort auto-discovery of a single factory archive (*.rar or *.zip) in fw_dir."""
     if fw_dir is None or not fw_dir.is_dir():

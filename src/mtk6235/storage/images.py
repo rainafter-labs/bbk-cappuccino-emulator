@@ -12,7 +12,7 @@ from pathlib import Path
 
 from ..config.schema import DEFAULT_SD_PACK_MAPPINGS
 from ..platform import WINDOWS_7ZIP_PATHS, WINDOWS_WINRAR_PATHS, resolve_binary, subprocess_kwargs
-from .fat16 import SECTOR_SIZE, Fat16PartitionBuilder
+from .fat16 import SECTOR_SIZE, Fat16PartitionBuilder, _should_skip_host_entry
 
 
 def _copy_tree_contents(src_dir: Path, dst_dir: Path) -> None:
@@ -205,6 +205,8 @@ def build_sd_fat_image(
                 root_items.append((guest_name, src))
     if extra_tree is not None and extra_tree.exists():
         for item in sorted(extra_tree.iterdir(), key=lambda p: p.name):
+            if _should_skip_host_entry(item.name) or item.is_symlink():
+                continue
             root_items.append((item.name, item))
 
     p1 = Fat16PartitionBuilder(total_sectors=part1_secs, sectors_per_cluster=sectors_per_cluster)

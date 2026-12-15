@@ -73,6 +73,7 @@ class SidecarSession:
         self._camera_mode = "external"
         self._pending_sd_enabled: bool | None = None
         self._pending_sd_path: Path | None = None
+        self._pending_sd_dir: Path | None = None
 
     def _send_error(self, code: str, message: str, *, ref_seq: int | None = None, fatal: bool = False) -> None:
         body: dict[str, Any] = {"code": code, "message": message, "fatal": fatal}
@@ -89,19 +90,33 @@ class SidecarSession:
     def _send_storage_state(self, *, requires_reset: bool = False) -> None:
         sd_mounted = False
         sd_image: str | None = None
+        sd_dir: str | None = None
         if self._machine is not None and self._machine.sd_disk is not None:
             sd_mounted = True
             sd_image = str(self._machine.sd_disk.image_path)
-        elif self._cfg is not None and self._cfg.storage.sd.enabled and self._cfg.storage.sd.image_path.exists():
-            sd_image = str(self._cfg.storage.sd.image_path)
+            sd_sync = getattr(self._machine, "_sd_dir_sync", None)
+            if sd_sync is not None:
+                sd_dir = str(sd_sync.host_dir)
+        elif self._cfg is not None and self._cfg.storage.sd.enabled:
+            if self._cfg.storage.sd.host_dir is not None:
+                sd_dir = str(self._cfg.storage.sd.host_dir)
+            if self._cfg.storage.sd.image_path.exists():
+                sd_image = str(self._cfg.storage.sd.image_path)
 
         pending_str: str | None
+        pending_dir_str: str | None
         if self._pending_sd_enabled is False:
             pending_str = None
+            pending_dir_str = None
+        elif self._pending_sd_dir is not None:
+            pending_dir_str = str(self._pending_sd_dir)
+            pending_str = str(self._pending_sd_path) if self._pending_sd_path is not None else sd_image
         elif self._pending_sd_path is not None:
             pending_str = str(self._pending_sd_path)
+            pending_dir_str = None
         else:
             pending_str = sd_image
+            pending_dir_str = sd_dir
 
         self.transport.send_control(
             MsgKind.STORAGE,
@@ -109,6 +124,8 @@ class SidecarSession:
                 "sd_mounted": sd_mounted,
                 "sd_image": sd_image,
                 "pending_sd_image": pending_str,
+                "sd_dir": sd_dir,
+                "pending_sd_dir": pending_dir_str,
                 "requires_reset": requires_reset,
             },
         )
@@ -121,6 +138,7 @@ class SidecarSession:
             "factory_archive": "factory_archive",
             "factory_config_dir": "factory_config_dir",
             "sd_img": "sd_img",
+            "sd_dir": "sd_dir",
             "sd_pack": "sd_pack",
             "soundfont": "soundfont",
             "slice_size": "slice_size",
@@ -157,9 +175,17 @@ class SidecarSession:
         # Apply pending SD card cold switch if requested prior to reset.
         if self._pending_sd_enabled is not None:
             cfg.storage.sd.enabled = self._pending_sd_enabled
-            if self._pending_sd_enabled and self._pending_sd_path is not None:
-                cfg.storage.sd.image_path = self._pending_sd_path
-                cfg.storage.sd.auto_build = False
+            if self._pending_sd_enabled:
+                if self._pending_sd_dir is not None:
+                    cfg.storage.sd.host_dir = self._pending_sd_dir
+                    if self._pending_sd_path is not None:
+                        cfg.storage.sd.image_path = self._pending_sd_path
+                elif self._pending_sd_path is not None:
+                    cfg.storage.sd.host_dir = None
+                    cfg.storage.sd.image_path = self._pending_sd_path
+                    cfg.storage.sd.auto_build = False
+            else:
+                cfg.storage.sd.host_dir = None
 
         audio_sink_mode = str(params.get("audio_sink", "protocol")).lower()
         if audio_sink_mode not in ("protocol", "pygame", "none"):
@@ -524,19 +550,39 @@ class SidecarSession:
             body = decode_control(frame)
             op = body.get("op")
             if op == "insert":
-                img = body.get("image")
-                if not isinstance(img, str) or not img.strip():
-                    self._send_error("invalid_sd", "sd insert requires non-empty 'image' path", ref_seq=frame.seq)
+                raw_dir = body.get("dir")
+                raw_img = body.get("image")
+                if isinstance(raw_dir, str) and raw_dir.strip():
+                    dir_path = Path(raw_dir).expanduser()
+                    if not dir_path.is_dir():
+                        self._send_error("sd_not_found", f"SD directory not found: {dir_path}", ref_seq=frame.seq)
+                        return False
+                    self._pending_sd_enabled = True
+                    self._pending_sd_dir = dir_path
+                    self._pending_sd_path = (
+                        Path(raw_img).expanduser() if isinstance(raw_img, str) and raw_img.strip() else None
+                    )
+                    self._send_storage_state(requires_reset=True)
                     return False
-                img_path = Path(img).expanduser()
+
+                if not isinstance(raw_img, str) or not raw_img.strip():
+                    self._send_error(
+                        "invalid_sd",
+                        "sd insert requires non-empty 'dir' or 'image' path",
+                        ref_seq=frame.seq,
+                    )
+                    return False
+                img_path = Path(raw_img).expanduser()
                 if not img_path.is_file():
                     self._send_error("sd_not_found", f"SD image not found: {img_path}", ref_seq=frame.seq)
                     return False
                 self._pending_sd_enabled = True
+                self._pending_sd_dir = None
                 self._pending_sd_path = img_path
                 self._send_storage_state(requires_reset=True)
             elif op == "eject":
                 self._pending_sd_enabled = False
+                self._pending_sd_dir = None
                 self._pending_sd_path = None
                 self._send_storage_state(requires_reset=True)
             else:

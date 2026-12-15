@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from mtk6235.config import EmulatorConfig, FirmwareConfig
-from mtk6235.firmware import load_firmware_images, resolve_symbols_path
+from mtk6235.firmware import load_firmware_images, resolve_factory_config_dir, resolve_symbols_path
 from mtk6235.machine import MT6235Machine
 
 
@@ -103,3 +103,15 @@ def test_machine_rejects_oversized_firmware_before_memmove(tmp_path: Path) -> No
     cfg.storage.sd.enabled = False
     with pytest.raises(ValueError, match=r"SECONDARY_ROM"):
         MT6235Machine(cfg)
+
+
+def test_resolve_factory_config_dir_autodiscovery(tmp_path: Path) -> None:
+    fw_dir = _write_dummy_firmware(tmp_path / "fw_with_cfg")
+    assert resolve_factory_config_dir(fw_dir) is None
+
+    empty_cfg = fw_dir / "config"
+    empty_cfg.mkdir()
+    assert resolve_factory_config_dir(fw_dir) is None
+
+    (empty_cfg / "Resource.irf").write_bytes(b"IRF")
+    assert resolve_factory_config_dir(fw_dir) == empty_cfg

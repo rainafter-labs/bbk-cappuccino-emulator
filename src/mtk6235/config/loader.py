@@ -69,7 +69,7 @@ def _apply_toml_dict(
                 cfg.storage.sd.enabled = bool(sd["enabled"])
             if "image_path" in sd and sd["image_path"]:
                 cfg.storage.sd.image_path = expand_path(str(sd["image_path"]), base_dir=base_dir, env=env)
-            for key in ("pack_dir", "extra_tree"):
+            for key in ("host_dir", "pack_dir", "extra_tree"):
                 if key in sd:
                     setattr(cfg.storage.sd, key, _as_opt_path(sd[key], base_dir=base_dir, env=env))
             for key in ("total_sectors", "sectors_per_cluster"):
@@ -204,6 +204,8 @@ def _apply_cli_overrides(cfg: EmulatorConfig, overrides: Mapping[str, Any]) -> b
 
     if overrides.get("sd_img") is not None:
         cfg.storage.sd.image_path = expand_path(str(overrides["sd_img"]), base_dir=Path.cwd())
+    if overrides.get("sd_dir") is not None:
+        cfg.storage.sd.host_dir = expand_path(str(overrides["sd_dir"]), base_dir=Path.cwd())
     if overrides.get("sd_pack") is not None:
         cfg.storage.sd.pack_dir = expand_path(str(overrides["sd_pack"]), base_dir=Path.cwd())
     if overrides.get("no_sd"):

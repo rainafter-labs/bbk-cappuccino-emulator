@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config.loader import load_config
-from ..firmware.loader import load_firmware_images, resolve_factory_archive
+from ..firmware.loader import load_firmware_images, resolve_factory_archive, resolve_factory_config_dir
 from ..firmware.symbols import SymbolTable
 from ..platform import ensure_unicorn_windows_cfg_compatible, is_windows_cfg_enabled
 from ..storage.disks import VirtualBlockDisk
@@ -213,6 +213,7 @@ def _cmd_firmware_probe(args: argparse.Namespace) -> int:
     sym_table = SymbolTable.from_file(loaded.symbols_path)
     sym_bytes = loaded.symbols_path.read_bytes()
     archive_path = resolve_factory_archive(loaded.firmware_dir)
+    config_dir = resolve_factory_config_dir(loaded.firmware_dir)
 
     milestones = {
         name: (f"0x{addr:08x}" if (addr := sym_table.get(name)) is not None else None)
@@ -250,6 +251,7 @@ def _cmd_firmware_probe(args: argparse.Namespace) -> int:
                 },
             },
             "factory_archive": str(archive_path) if archive_path is not None else None,
+            "factory_config_dir": str(config_dir) if config_dir is not None else None,
             "milestones": milestones,
         }
     )

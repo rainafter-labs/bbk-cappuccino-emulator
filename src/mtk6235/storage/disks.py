@@ -66,6 +66,7 @@ class VirtualBlockDisk:
                 )
             self.total_sectors = self.size // SECTOR_SIZE
             self.mounted = False
+            self.dirty = False
         except Exception:
             if self._mm is not None and not self._mm.closed:
                 self._mm.close()
@@ -86,6 +87,7 @@ class VirtualBlockDisk:
             return False
         start = sector * SECTOR_SIZE
         self._mm[start : start + len(buf)] = buf
+        self.dirty = True
         return True
 
     def flush(self) -> None:

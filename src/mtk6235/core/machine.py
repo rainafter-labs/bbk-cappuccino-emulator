@@ -16,7 +16,12 @@ from unicorn.arm_const import (
 )
 
 from ..config.schema import EmulatorConfig
-from ..firmware.loader import LoadedFirmware, load_firmware_images, resolve_factory_archive
+from ..firmware.loader import (
+    LoadedFirmware,
+    load_firmware_images,
+    resolve_factory_archive,
+    resolve_factory_config_dir,
+)
 from ..firmware.symbols import SymbolTable
 from ..hle.audio import AudioController, install_audio_hooks
 from ..hle.boot_mmu import install_boot_mmu_hooks
@@ -38,6 +43,7 @@ from ..platform import ensure_unicorn_windows_cfg_compatible
 from ..storage.disks import VirtualBlockDisk, VirtualNandDisk
 from ..storage.fat16 import read_fat16_file_from_disk
 from ..storage.images import build_nand_fat_image, build_sd_fat_image
+from ..storage.sd_sync import SdDirSyncState, pack_host_dir_to_sd_image, sync_sd_image_to_host_dir
 from .diagnostics import Diagnostics, format_regs
 from .runner import TDMA_TICK_SECONDS
 
@@ -156,11 +162,16 @@ class MT6235Machine:
         if not nand_path.exists():
             if not nand_cfg.auto_build:
                 raise FileNotFoundError(f"NAND FAT image not found and auto_build disabled: {nand_path}")
-            archive = nand_cfg.factory_archive or resolve_factory_archive(self.firmware_dir)
+            config_dir = nand_cfg.factory_config_dir or resolve_factory_config_dir(self.firmware_dir)
+            archive = (
+                None
+                if config_dir is not None
+                else (nand_cfg.factory_archive or resolve_factory_archive(self.firmware_dir))
+            )
             build_nand_fat_image(
                 nand_path,
                 archive_path=archive,
-                config_dir=nand_cfg.factory_config_dir,
+                config_dir=config_dir,
                 extra_dir=nand_cfg.extra_dir,
                 unrar_bin=nand_cfg.unrar_bin,
             )
@@ -168,10 +179,20 @@ class MT6235Machine:
 
         sd_cfg = cfg.storage.sd
         self.sd_disk: VirtualBlockDisk | None = None
+        self._sd_dir_sync: SdDirSyncState | None = None
         if sd_cfg.enabled:
             resolved_sd = Path(sd_path) if sd_path is not None else Path(sd_cfg.image_path)
             resolved_pack = Path(sd_pack_dir) if sd_pack_dir is not None else sd_cfg.pack_dir
-            if not resolved_sd.exists() and sd_cfg.auto_build:
+            if sd_cfg.host_dir is not None:
+                # Why: 宿主机目录模式每次启动都以用户文件夹为真源原子打包至托管镜像，关机时再增量回写修改。
+                print(f"[SD] Packing host directory {sd_cfg.host_dir} -> {resolved_sd}...")
+                self._sd_dir_sync = pack_host_dir_to_sd_image(
+                    sd_cfg.host_dir,
+                    resolved_sd,
+                    min_total_sectors=sd_cfg.total_sectors,
+                    preferred_spc=sd_cfg.sectors_per_cluster,
+                )
+            elif not resolved_sd.exists() and sd_cfg.auto_build:
                 has_pack = resolved_pack is not None and resolved_pack.exists()
                 has_extra = sd_cfg.extra_tree is not None and sd_cfg.extra_tree.exists()
                 if has_pack or has_extra:
@@ -313,7 +334,18 @@ class MT6235Machine:
         if getattr(self, "disk", None) is not None:
             self.disk.close()
         if getattr(self, "sd_disk", None) is not None:
-            self.sd_disk.close()
+            sd_disk = self.sd_disk
+            sd_sync = getattr(self, "_sd_dir_sync", None)
+            try:
+                sd_disk.flush()
+                if sd_sync is not None and sd_disk.dirty:
+                    stats = sync_sd_image_to_host_dir(sd_disk, sd_sync)
+                    print(
+                        f"[SD] Synced host directory {sd_sync.host_dir}: "
+                        f"written={stats['written']} deleted_files={stats['deleted_files']}"
+                    )
+            finally:
+                sd_disk.close()
 
     def __enter__(self) -> Self:
         return self

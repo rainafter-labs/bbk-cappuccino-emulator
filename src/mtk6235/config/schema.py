@@ -38,10 +38,11 @@ class NandStorageConfig:
 
 @dataclass
 class SdStorageConfig:
-    """Virtual TF/SD card image configuration and host pack directory mapping."""
+    """Virtual TF/SD card image configuration and host folder/pack directory mapping."""
 
     enabled: bool = True
     image_path: Path = Path("data/sd_card.img")
+    host_dir: Path | None = None
     pack_dir: Path | None = None
     extra_tree: Path | None = None
     total_sectors: int = 655_360

@@ -4,6 +4,7 @@ from .loader import (
     LoadedFirmware,
     load_firmware_images,
     resolve_factory_archive,
+    resolve_factory_config_dir,
     resolve_symbols_path,
 )
 from .symbols import Symbol, SymbolTable
@@ -14,5 +15,6 @@ __all__ = [
     "SymbolTable",
     "load_firmware_images",
     "resolve_factory_archive",
+    "resolve_factory_config_dir",
     "resolve_symbols_path",
 ]

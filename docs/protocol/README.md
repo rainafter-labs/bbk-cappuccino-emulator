@@ -79,11 +79,11 @@
 | Kind | 名称 | 编码 | 载荷结构 / 字段 | 说明 |
 | --- | --- | --- | --- | --- |
 | `0x01` | `hello` | MsgPack | `{min_version: str, max_version: str, client?: str, capabilities?: list[str]}` | 协议版本与能力协商 |
-| `0x02` | `boot` | MsgPack | `{firmware_dir?: str, config_path?: str, no_config?: bool, nand_img?: str, factory_archive?: str, factory_config_dir?: str, sd_img?: str, sd_pack?: str, no_sd?: bool, virtual_sim?: bool, enable_net?: bool, https_proxy?: bool, skip_boot_anim?: bool, trace_mmio?: bool, slice_size?: int, audio_sink?: "protocol"\|"pygame"\|"none", camera_mode?: "external"\|"host"\|"synthetic"\|"none", camera_device?: str, soundfont?: str}` | 汇入 `load_config`（优先级 `默认值 < toml < MTK6235_* < boot`）并启动模拟器 |
+| `0x02` | `boot` | MsgPack | `{firmware_dir?: str, config_path?: str, no_config?: bool, nand_img?: str, factory_archive?: str, factory_config_dir?: str, sd_img?: str, sd_dir?: str, sd_pack?: str, no_sd?: bool, virtual_sim?: bool, enable_net?: bool, https_proxy?: bool, skip_boot_anim?: bool, trace_mmio?: bool, slice_size?: int, audio_sink?: "protocol"\|"pygame"\|"none", camera_mode?: "external"\|"host"\|"synthetic"\|"none", camera_device?: str, soundfont?: str}` | 汇入 `load_config`（优先级 `默认值 < toml < MTK6235_* < boot`）并启动模拟器 |
 | `0x03` | `key` | MsgPack | `{code: str, down: bool}` | 语义按键按下/松开（`KeypadDevice.press` / `release`） |
 | `0x04` | `key_release_all` | MsgPack | `{}` | 窗口失焦时释放全部已按按键（`release_all`） |
 | `0x05` | `run_control` | MsgPack | `{op: "pause"\|"resume"\|"reset"\|"speed", cold?: bool, speed?: float}` | 运行控制；`speed` 需为有限正数 |
-| `0x06` | `sd` | MsgPack | `{op: "insert"\|"eject", image?: str}` | SD 卡冷切换镜像配置，下次冷重启生效 |
+| `0x06` | `sd` | MsgPack | `{op: "insert"\|"eject", dir?: str, image?: str}` | SD 卡冷切换目录或镜像配置，下次冷重启生效 |
 | `0x07` | `camera_frame` | Binary | `>HHB`（`w`, `h`, `fmt`）+ `rgb24` | 仅当 `fmt=0 (rgb24)` 时合法，长度必须严格等于 `5 + w*h*3` |
 | `0x08` | `power_env` | MsgPack | `{battery_pct?: int, charger?: bool, headset?: bool}` | 更新 VBAT/VCHARGER/PMU 充电检测与耳机路由 |
 | `0x09` | `screenshot` | MsgPack | `{format?: "png"\|"rgb24"}` | 请求截取当前 LCD 帧 |
@@ -104,7 +104,7 @@
 | `0x87` | `milestone` | MsgPack | `{name: str, addr: int}` | 固件启动里程碑到达通知 |
 | `0x88` | `frame` | Binary | `>HHHHB`（`w`, `h`, `roi_x`, `roi_y`, `fmt`）+ `pixels` | LCD 帧；`fmt=0` 为 `rgb24`（`w*h*3`），`fmt=1` 为 `rgb565`（`w*h*2`） |
 | `0x89` | `camera_request` | MsgPack | `{active: bool, w: int, h: int}` | 固件相机开启/改变预览尺寸/关闭时触发 |
-| `0x8A` | `storage` | MsgPack | `{sd_mounted: bool, sd_image: str\|null, pending_sd_image: str\|null, requires_reset: bool}` | 当前及待生效 SD 镜像状态 |
+| `0x8A` | `storage` | MsgPack | `{sd_mounted: bool, sd_image: str\|null, pending_sd_image: str\|null, sd_dir?: str\|null, pending_sd_dir?: str\|null, requires_reset: bool}` | 当前及待生效 SD 目录/镜像状态 |
 | `0x8B` | `device_state` | MsgPack | `{backlight: float, backlight_level: int, keypad_led: float, vibrator: bool}` | 背光（`0.0..1.0`）、键盘灯（`0.0..1.0`）、振动开关状态 |
 | `0x8C` | `screenshot_data` | Binary | `>HHB`（`w`, `h`, `fmt`）+ `image_bytes` | 截图响应；`fmt=0` 为 `rgb24`，`fmt=1` 为 `png` |
 | `0x8D` | `pong` | MsgPack | `{ts?: float}` | 心跳响应 |

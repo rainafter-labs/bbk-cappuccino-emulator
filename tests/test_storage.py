@@ -4,6 +4,8 @@ import struct
 import zipfile
 from pathlib import Path
 
+import pytest
+
 from mtk6235.firmware import resolve_factory_archive
 from mtk6235.hle.storage_fdm5 import SECTOR_SIZE, VirtualBlockDisk, VirtualNandDisk
 from mtk6235.storage.mkdisk import build_nand_fat_image, build_sd_fat_image, read_fat16_file_from_disk
@@ -168,3 +170,63 @@ def test_build_nand_from_config_dir_and_zip_and_custom_sd_mappings(tmp_path: Pat
     )
     with VirtualBlockDisk(sd_img) as sd:
         assert read_fat16_file_from_disk(sd, 63, "音乐/song.mp3") == b"MP3BYTES"
+
+
+def test_sd_host_dir_pack_and_bidirectional_sync(tmp_path: Path) -> None:
+    from mtk6235.storage.sd_sync import (
+        _choose_sd_geometry,
+        pack_host_dir_to_sd_image,
+        sync_sd_image_to_host_dir,
+    )
+
+    host_dir = tmp_path / "sd_folder"
+    (host_dir / "音乐").mkdir(parents=True)
+    (host_dir / "音乐" / "hello.mp3").write_bytes(b"ORIGINAL_MP3")
+    (host_dir / "OldDir").mkdir()
+    (host_dir / "OldDir" / "drop.txt").write_bytes(b"WILL_DELETE")
+    (host_dir / ".hidden_keep").write_bytes(b"PROTECTED_DOTFILE")
+    (host_dir / "OldDir" / ".DS_Store").write_bytes(b"PROTECTED_NESTED")
+
+    work_img = tmp_path / "cache" / "work_sd.img"
+    state = pack_host_dir_to_sd_image(host_dir, work_img, min_total_sectors=40_000, preferred_spc=4)
+    assert work_img.is_file()
+
+    with VirtualBlockDisk(work_img) as disk:
+        assert disk.dirty is False
+        assert read_fat16_file_from_disk(disk, 63, "音乐/hello.mp3") == b"ORIGINAL_MP3"
+        assert read_fat16_file_from_disk(disk, 63, "OldDir/drop.txt") == b"WILL_DELETE"
+        # 隐藏文件不应被打包进 FAT16 镜像。
+        assert read_fat16_file_from_disk(disk, 63, ".hidden_keep") is None
+
+    # 模拟手机侧在 SD 镜像中：新增照片、修改音乐、删除 OldDir/drop.txt。
+    guest_stage = tmp_path / "guest_stage"
+    (guest_stage / "音乐").mkdir(parents=True)
+    (guest_stage / "音乐" / "hello.mp3").write_bytes(b"UPDATED_MP3_DATA")
+    (guest_stage / "Photos").mkdir()
+    (guest_stage / "Photos" / "IMG0001.JPG").write_bytes(b"\xff\xd8\xff\xd9")
+    build_sd_fat_image(work_img, extra_tree=guest_stage, total_sectors=40_000, sectors_per_cluster=4)
+
+    with VirtualBlockDisk(work_img) as disk:
+        # 写入扇区后必须置位 dirty。
+        sec0 = disk.read_sectors(0, 1)
+        assert sec0 is not None
+        assert disk.write_sectors(0, 1, sec0) is True
+        assert disk.dirty is True
+
+        stats = sync_sd_image_to_host_dir(disk, state)
+        assert stats["written"] == 2
+        assert stats["deleted_files"] == 1
+
+    assert (host_dir / "音乐" / "hello.mp3").read_bytes() == b"UPDATED_MP3_DATA"
+    assert (host_dir / "Photos" / "IMG0001.JPG").read_bytes() == b"\xff\xd8\xff\xd9"
+    assert not (host_dir / "OldDir" / "drop.txt").exists()
+    # 隐藏文件及其所在的非空父目录必须受到保护。
+    assert (host_dir / ".hidden_keep").read_bytes() == b"PROTECTED_DOTFILE"
+    assert (host_dir / "OldDir" / ".DS_Store").read_bytes() == b"PROTECTED_NESTED"
+
+    # 验证大容量自动扩容与超限拒绝。
+    total_secs, spc = _choose_sd_geometry(600 * 1024 * 1024)
+    assert total_secs > 655_360
+    assert spc in (32, 64)
+    with pytest.raises(ValueError, match="FAT16B"):
+        _choose_sd_geometry(2_100 * 1024 * 1024)

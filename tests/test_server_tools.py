@@ -227,6 +227,8 @@ def test_firmware_probe_synthetic_valid_and_invalid_cases(
     (fw_dir / "DEMAND_PAGING_ROM0").write_bytes(dp0_bytes)
     (fw_dir / "bbk.sym").write_text(sym_text, encoding="utf-8")
     (fw_dir / "factory.zip").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    (fw_dir / "config").mkdir()
+    (fw_dir / "config" / "Resource.irf").write_bytes(b"IRF")
 
     rc, res = _run_tool_json(capsys, ["firmware", "probe", "--firmware", str(fw_dir), "--no-config", "--json"])
     assert rc == 0
@@ -237,6 +239,7 @@ def test_firmware_probe_synthetic_valid_and_invalid_cases(
     assert res["milestones"]["EntryIdleScreen"] == "0x00200000"  # type: ignore[index]
     assert res["milestones"]["IdleTask"] is None  # type: ignore[index]
     assert res["factory_archive"] == str(fw_dir / "factory.zip")
+    assert res["factory_config_dir"] == str(fw_dir / "config")
 
     # Empty ROM must be explicitly rejected
     (fw_dir / "ROM").write_bytes(b"")

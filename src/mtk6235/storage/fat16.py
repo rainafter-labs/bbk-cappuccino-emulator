@@ -200,7 +200,7 @@ class Fat16PartitionBuilder:
             entries.extend(self._make_dirent(b"..         ", 0x10, 0, 0))
 
         for child in sorted(host_dir.iterdir(), key=lambda p: p.name):
-            if _should_skip_host_entry(child.name):
+            if _should_skip_host_entry(child.name) or child.is_symlink():
                 continue
             self._append_host_child(child, entries, child_dotdot_offsets, dir_sfns)
         return entries, child_dotdot_offsets

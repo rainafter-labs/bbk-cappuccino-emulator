@@ -41,6 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--factory-archive", default=None, help="Path to factory config archive (.rar/.zip)")
     parser.add_argument("--factory-config-dir", default=None, help="Path to pre-extracted factory config directory")
     parser.add_argument("--sd-img", default=None, help="Path to virtual TF/SD card FAT16 image")
+    parser.add_argument("--sd-dir", default=None, help="Path to host directory synced bidirectionally as TF/SD card")
     parser.add_argument("--sd-pack", default=None, help="Path to SD card resource pack directory")
     parser.add_argument("--no-sd", action="store_true", default=None, help="Disable virtual TF/SD card (E:\\)")
     parser.add_argument(
@@ -96,6 +97,7 @@ def main(
         "factory_archive": args.factory_archive,
         "factory_config_dir": args.factory_config_dir,
         "sd_img": args.sd_img,
+        "sd_dir": args.sd_dir,
         "sd_pack": args.sd_pack,
         "no_sd": args.no_sd,
         "virtual_sim": args.virtual_sim,
