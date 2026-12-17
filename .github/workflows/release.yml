@@ -125,8 +125,14 @@ jobs:
       - name: Install build tools (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y zstd cmake ninja-build
+          # Why: GitHub Ubuntu runner 预置的 Microsoft APT 源偶发返回 403，禁用后再更新以避免阻断 Ubuntu 官方包安装。
+          for f in /etc/apt/sources.list.d/*; do
+            if [ -f "$f" ] && grep -q 'packages\.microsoft\.com' "$f"; then
+              sudo rm -f "$f"
+            fi
+          done
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y zstd cmake ninja-build
 
       - name: Install build tools (macOS)
         if: runner.os == 'macOS'
