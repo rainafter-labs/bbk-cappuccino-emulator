@@ -146,6 +146,10 @@ def test_build_nand_from_config_dir_and_zip_and_custom_sd_mappings(tmp_path: Pat
         assert read_fat16_file_from_disk(d1, 63, "@Java/ENCRKEY") == b"KEY123"
         assert read_fat16_file_from_disk(d1, 65536, "Resource.irf") == b"IRF_PAYLOAD"
         assert read_fat16_file_from_disk(d1, 65536, "test.txt") == b"BBK_FACTORY_DATA_OK\n"
+        from mtk6235.storage.fat16 import FAT_ATTR_DIRECTORY, FAT_ATTR_HIDDEN, FAT_ATTR_SYSTEM, list_fat16_entries
+
+        nand_root = {e["name"]: e for e in list_fat16_entries(d1, 63)}
+        assert nand_root["@Java"]["attr"] == (FAT_ATTR_DIRECTORY | FAT_ATTR_HIDDEN | FAT_ATTR_SYSTEM)
 
     zip_path = tmp_path / "factory.zip"
     with zipfile.ZipFile(zip_path, "w") as zf:
@@ -230,3 +234,135 @@ def test_sd_host_dir_pack_and_bidirectional_sync(tmp_path: Path) -> None:
     assert spc in (32, 64)
     with pytest.raises(ValueError, match="FAT16B"):
         _choose_sd_geometry(2_100 * 1024 * 1024)
+
+
+def test_sd_host_dir_preserves_fat_hidden_and_system_attributes(tmp_path: Path) -> None:
+    import sys
+
+    from mtk6235.storage.fat16 import (
+        FAT_ATTR_ARCHIVE,
+        FAT_ATTR_DIRECTORY,
+        FAT_ATTR_HIDDEN,
+        FAT_ATTR_READ_ONLY,
+        FAT_ATTR_SYSTEM,
+        detect_fat16_geometry,
+        list_fat16_entries,
+    )
+    from mtk6235.storage.sd_sync import (
+        FAT_ATTRS_METADATA_FILENAME,
+        pack_host_dir_to_sd_image,
+        sync_sd_image_to_host_dir,
+    )
+
+    # 1. 历史已被“洗白”的宿主机目录（无 .bbk-fat-attrs.json）：打包时应自动兜底恢复已知隐藏属性。
+    host_dir = tmp_path / "legacy_sd"
+    (host_dir / "@CIDB").mkdir(parents=True)
+    (host_dir / "@CIDB" / "CIDB").write_bytes(b"CIDB_DATA")
+    (host_dir / "@JAVA").mkdir()
+    (host_dir / "@Playlists").mkdir()
+    (host_dir / "@Playlists" / "audio_play_list.lis").write_bytes(b"LIST")
+    (host_dir / "我的音乐").mkdir()
+    (host_dir / "我的音乐" / "song.mp3").write_bytes(b"MP3")
+    (host_dir / "DeviceInfo.xml").write_bytes(b"<dev/>")
+    (host_dir / "MobileInfo.Ini").write_bytes(b"[info]")
+    if sys.platform.startswith("linux"):
+        (host_dir / ".hidden").write_text("user_custom_hidden\n", encoding="utf-8")
+
+    work_img = tmp_path / "cache" / "work_sd.img"
+    state = pack_host_dir_to_sd_image(host_dir, work_img, min_total_sectors=40_000, preferred_spc=4)
+    with VirtualBlockDisk(work_img) as disk:
+        geom = detect_fat16_geometry(disk)
+        root_entries = {e["name"]: e for e in list_fat16_entries(disk, geom.part_lba)}
+        assert root_entries["@CIDB"]["attr"] == (FAT_ATTR_DIRECTORY | FAT_ATTR_HIDDEN)
+        assert root_entries["@JAVA"]["attr"] == (FAT_ATTR_DIRECTORY | FAT_ATTR_HIDDEN | FAT_ATTR_SYSTEM)
+        assert root_entries["@Playlists"]["attr"] == (FAT_ATTR_DIRECTORY | FAT_ATTR_HIDDEN)
+        assert root_entries["DeviceInfo.xml"]["attr"] == FAT_ATTR_HIDDEN
+        assert root_entries["MobileInfo.Ini"]["attr"] == FAT_ATTR_HIDDEN
+        assert root_entries["我的音乐"]["attr"] == FAT_ATTR_DIRECTORY
+        assert FAT_ATTRS_METADATA_FILENAME not in root_entries
+
+    # 2. 模拟手机运行期创建任意非 @ 隐藏目录（如 SAT）与只读/隐藏嵌套文件，同时把 @CIDB 显式取消隐藏。
+    guest_stage = tmp_path / "guest_stage"
+    (guest_stage / "@CIDB").mkdir(parents=True)
+    (guest_stage / "@CIDB" / "CIDB").write_bytes(b"CIDB_DATA")
+    (guest_stage / "@JAVA").mkdir()
+    (guest_stage / "@Playlists").mkdir()
+    (guest_stage / "@Playlists" / "audio_play_list.lis").write_bytes(b"LIST_V2")
+    (guest_stage / "SAT").mkdir()
+    (guest_stage / "SAT" / "secret.bin").write_bytes(b"SEC")
+    (guest_stage / "我的音乐").mkdir()
+    (guest_stage / "我的音乐" / "song.mp3").write_bytes(b"MP3")
+    (guest_stage / "DeviceInfo.xml").write_bytes(b"<dev/>")
+    (guest_stage / "MobileInfo.Ini").write_bytes(b"[info]")
+
+    custom_attrs = {
+        "@cidb": FAT_ATTR_DIRECTORY,  # 显式取消隐藏，后续重打包不得再被兜底规则重新隐藏
+        "@java": FAT_ATTR_DIRECTORY | FAT_ATTR_HIDDEN | FAT_ATTR_SYSTEM,
+        "@playlists": FAT_ATTR_DIRECTORY | FAT_ATTR_HIDDEN,
+        "@playlists/audio_play_list.lis": FAT_ATTR_ARCHIVE | FAT_ATTR_HIDDEN,
+        "sat": FAT_ATTR_DIRECTORY | FAT_ATTR_HIDDEN,
+        "sat/secret.bin": FAT_ATTR_READ_ONLY | FAT_ATTR_HIDDEN,
+        "deviceinfo.xml": FAT_ATTR_HIDDEN,
+        "mobileinfo.ini": FAT_ATTR_HIDDEN,
+    }
+    build_sd_fat_image(
+        work_img,
+        extra_tree=guest_stage,
+        fat_attrs=custom_attrs,
+        total_sectors=40_000,
+        sectors_per_cluster=4,
+    )
+
+    with VirtualBlockDisk(work_img) as disk:
+        sec0 = disk.read_sectors(0, 1)
+        assert sec0 is not None
+        assert disk.write_sectors(0, 1, sec0) is True
+        sync_sd_image_to_host_dir(disk, state)
+
+    assert (host_dir / FAT_ATTRS_METADATA_FILENAME).is_file()
+    if sys.platform.startswith("linux"):
+        hidden_lines = (host_dir / ".hidden").read_text(encoding="utf-8").splitlines()
+        assert "user_custom_hidden" in hidden_lines
+        assert "@JAVA" in hidden_lines
+        assert "@Playlists" in hidden_lines
+        assert "SAT" in hidden_lines
+        assert "DeviceInfo.xml" in hidden_lines
+        assert "MobileInfo.Ini" in hidden_lines
+        assert "@CIDB" not in hidden_lines
+
+    # 3. 再次开机打包：必须精确还原所有 FAT16 属性，且不得将元数据文件或 .hidden 打包进镜像。
+    work_img2 = tmp_path / "cache" / "work_sd_2.img"
+    state2 = pack_host_dir_to_sd_image(host_dir, work_img2, min_total_sectors=40_000, preferred_spc=4)
+    with VirtualBlockDisk(work_img2) as disk:
+        geom = detect_fat16_geometry(disk)
+        root_entries = {e["name"]: e for e in list_fat16_entries(disk, geom.part_lba)}
+        assert root_entries["@CIDB"]["attr"] == FAT_ATTR_DIRECTORY
+        assert root_entries["@JAVA"]["attr"] == (FAT_ATTR_DIRECTORY | FAT_ATTR_HIDDEN | FAT_ATTR_SYSTEM)
+        assert root_entries["@Playlists"]["attr"] == (FAT_ATTR_DIRECTORY | FAT_ATTR_HIDDEN)
+        assert root_entries["SAT"]["attr"] == (FAT_ATTR_DIRECTORY | FAT_ATTR_HIDDEN)
+        assert root_entries["DeviceInfo.xml"]["attr"] == FAT_ATTR_HIDDEN
+        assert root_entries["MobileInfo.Ini"]["attr"] == FAT_ATTR_HIDDEN
+        assert FAT_ATTRS_METADATA_FILENAME not in root_entries
+        assert ".hidden" not in root_entries
+
+        pl_entries = {e["name"]: e for e in list_fat16_entries(disk, geom.part_lba, "@Playlists")}
+        assert pl_entries["audio_play_list.lis"]["attr"] == (FAT_ATTR_ARCHIVE | FAT_ATTR_HIDDEN)
+        sat_entries = {e["name"]: e for e in list_fat16_entries(disk, geom.part_lba, "SAT")}
+        assert sat_entries["secret.bin"]["attr"] == (FAT_ATTR_READ_ONLY | FAT_ATTR_HIDDEN)
+
+    # 4. 模拟手机删除整个 SAT 隐藏目录：宿主机清理时应先移走托管的 .hidden 并成功 rmdir SAT。
+    guest_stage2 = tmp_path / "guest_stage2"
+    (guest_stage2 / "我的音乐").mkdir(parents=True)
+    (guest_stage2 / "我的音乐" / "song.mp3").write_bytes(b"MP3")
+    build_sd_fat_image(work_img2, extra_tree=guest_stage2, total_sectors=40_000, sectors_per_cluster=4)
+    with VirtualBlockDisk(work_img2) as disk:
+        sec0 = disk.read_sectors(0, 1)
+        assert sec0 is not None
+        assert disk.write_sectors(0, 1, sec0) is True
+        sync_sd_image_to_host_dir(disk, state2)
+
+    assert not (host_dir / "SAT").exists()
+    assert not (host_dir / FAT_ATTRS_METADATA_FILENAME).exists()
+    if sys.platform.startswith("linux"):
+        hidden_lines_after = (host_dir / ".hidden").read_text(encoding="utf-8").splitlines()
+        assert hidden_lines_after == ["user_custom_hidden"]

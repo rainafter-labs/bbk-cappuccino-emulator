@@ -181,6 +181,7 @@ def build_sd_fat_image(
     *,
     extra_tree: Path | None = None,
     pack_mappings: Mapping[str, str] | None = None,
+    fat_attrs: Mapping[str, int] | None = None,
     total_sectors: int = 655_360,
     sectors_per_cluster: int = 16,
 ) -> int:
@@ -209,7 +210,11 @@ def build_sd_fat_image(
                 continue
             root_items.append((item.name, item))
 
-    p1 = Fat16PartitionBuilder(total_sectors=part1_secs, sectors_per_cluster=sectors_per_cluster)
+    p1 = Fat16PartitionBuilder(
+        total_sectors=part1_secs,
+        sectors_per_cluster=sectors_per_cluster,
+        fat_attrs=fat_attrs,
+    )
     p1.add_mapped_root_entries(root_items)
     p1_bytes = p1.finalize()
 

@@ -1,17 +1,86 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+import stat
 import struct
 import unicodedata
 from pathlib import Path
 from typing import Any, Protocol
 
 SECTOR_SIZE = 512
+FAT_ATTR_READ_ONLY = 0x01
+FAT_ATTR_HIDDEN = 0x02
+FAT_ATTR_SYSTEM = 0x04
+FAT_ATTR_VOLUME_ID = 0x08
+FAT_ATTR_DIRECTORY = 0x10
+FAT_ATTR_ARCHIVE = 0x20
+_FAT_PRESERVED_ATTR_MASK = (
+    FAT_ATTR_READ_ONLY | FAT_ATTR_HIDDEN | FAT_ATTR_SYSTEM | FAT_ATTR_ARCHIVE
+)
+_DEFAULT_HIDDEN_ROOT_FILES = frozenset({"deviceinfo.xml", "mobileinfo.ini"})
 _IGNORED_HOST_NAMES = frozenset({"thumbs.db", "desktop.ini", "icon\r"})
 
 
 def _should_skip_host_entry(name: str) -> bool:
     return name.startswith(".") or name.lower() in _IGNORED_HOST_NAMES
+
+
+def normalize_fat_rel_key(rel_path: str | tuple[str, ...]) -> str:
+    """将 FAT16 相对路径归一化为大小写不敏感、NFC 标准的 `/` 键。"""
+    if isinstance(rel_path, str):
+        parts = [p for p in rel_path.replace("\\", "/").split("/") if p]
+    else:
+        parts = [p for p in rel_path if p]
+    return "/".join(unicodedata.normalize("NFC", p).casefold() for p in parts)
+
+
+def default_firmware_fat_attr(rel_parts: tuple[str, ...], *, is_dir: bool) -> int | None:
+    """为缺失元数据的已知 MTK/BBK 根目录系统项提供默认 FAT16 隐藏属性兜底。"""
+    if len(rel_parts) != 1:
+        return None
+    name_cf = unicodedata.normalize("NFC", rel_parts[0]).casefold()
+    if is_dir:
+        if name_cf == "@java":
+            return FAT_ATTR_DIRECTORY | FAT_ATTR_HIDDEN | FAT_ATTR_SYSTEM
+        if name_cf.startswith("@"):
+            return FAT_ATTR_DIRECTORY | FAT_ATTR_HIDDEN
+        return None
+    if name_cf in _DEFAULT_HIDDEN_ROOT_FILES:
+        return FAT_ATTR_HIDDEN
+    return None
+
+
+def _sanitize_fat_attr(attr: int, *, is_dir: bool) -> int:
+    # Why: 强制保持目录位与真实条目类型一致并剥离 VOLUME_ID/LFN 位，防止损坏 FAT16 目录项结构。
+    preserved = int(attr) & _FAT_PRESERVED_ATTR_MASK
+    if is_dir:
+        return preserved | FAT_ATTR_DIRECTORY
+    return preserved
+
+
+def _read_host_fat_attr(path: Path, *, is_dir: bool) -> int | None:
+    """按需继承宿主机文件系统的隐藏/只读属性（Windows 文件属性或 macOS UF_HIDDEN）。"""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+
+    win_attrs = int(getattr(st, "st_file_attributes", 0))
+    if win_attrs:
+        extra = 0
+        if win_attrs & getattr(stat, "FILE_ATTRIBUTE_HIDDEN", 0x02):
+            extra |= FAT_ATTR_HIDDEN
+        if win_attrs & getattr(stat, "FILE_ATTRIBUTE_READONLY", 0x01):
+            extra |= FAT_ATTR_READ_ONLY
+        if extra:
+            return (FAT_ATTR_DIRECTORY | extra) if is_dir else (FAT_ATTR_ARCHIVE | extra)
+
+    uf_hidden = int(getattr(stat, "UF_HIDDEN", 0))
+    st_flags = int(getattr(st, "st_flags", 0))
+    if uf_hidden and (st_flags & uf_hidden):
+        return (FAT_ATTR_DIRECTORY | FAT_ATTR_HIDDEN) if is_dir else (FAT_ATTR_ARCHIVE | FAT_ATTR_HIDDEN)
+    return None
 
 
 def _sfn_checksum(sfn11: bytes) -> int:
@@ -97,9 +166,20 @@ def _lfn_entries(long_name: str, sfn11: bytes) -> bytes:
 class Fat16PartitionBuilder:
     """Pure-Python FAT16 partition builder (compatible with RTFiles-32)."""
 
-    def __init__(self, total_sectors: int = 65473, sectors_per_cluster: int = 4) -> None:
+    def __init__(
+        self,
+        total_sectors: int = 65473,
+        sectors_per_cluster: int = 4,
+        *,
+        fat_attrs: Mapping[str, int] | None = None,
+    ) -> None:
         self.total_sectors = total_sectors
         self.spc = sectors_per_cluster
+        self._fat_attrs: dict[str, int] = (
+            {normalize_fat_rel_key(k): int(v) for k, v in fat_attrs.items()}
+            if fat_attrs
+            else {}
+        )
         self.reserved_sectors = 4
         self.num_fats = 2
         self.root_entries = 512
@@ -187,11 +267,24 @@ class Fat16PartitionBuilder:
             size,
         )
 
+    def _resolve_entry_attr(self, child: Path, rel_parts: tuple[str, ...], *, is_dir: bool) -> int:
+        key = normalize_fat_rel_key(rel_parts)
+        if key in self._fat_attrs:
+            return _sanitize_fat_attr(self._fat_attrs[key], is_dir=is_dir)
+        fw_default = default_firmware_fat_attr(rel_parts, is_dir=is_dir)
+        if fw_default is not None:
+            return fw_default
+        host_attr = _read_host_fat_attr(child, is_dir=is_dir)
+        if host_attr is not None:
+            return host_attr
+        return FAT_ATTR_DIRECTORY if is_dir else FAT_ATTR_ARCHIVE
+
     def _populate_dir(
         self,
         host_dir: Path,
         is_root: bool,
         dir_sfns: set[bytes],
+        rel_parts: tuple[str, ...] = (),
     ) -> tuple[bytearray, list[int]]:
         entries = bytearray()
         child_dotdot_offsets: list[int] = []
@@ -202,7 +295,13 @@ class Fat16PartitionBuilder:
         for child in sorted(host_dir.iterdir(), key=lambda p: p.name):
             if _should_skip_host_entry(child.name) or child.is_symlink():
                 continue
-            self._append_host_child(child, entries, child_dotdot_offsets, dir_sfns)
+            self._append_host_child(
+                child,
+                entries,
+                child_dotdot_offsets,
+                dir_sfns,
+                parent_parts=rel_parts,
+            )
         return entries, child_dotdot_offsets
 
     def _append_host_child(
@@ -213,13 +312,15 @@ class Fat16PartitionBuilder:
         dir_sfns: set[bytes],
         *,
         entry_name: str | None = None,
+        parent_parts: tuple[str, ...] = (),
     ) -> None:
         name = unicodedata.normalize("NFC", entry_name or child.name)
+        child_parts = (*parent_parts, name)
         sfn = _make_sfn(name, dir_sfns)
         lfn = _lfn_entries(name, sfn)
         if child.is_dir():
             entries.extend(lfn)
-            sub_bytes, grand_dotdots = self._populate_dir(child, False, set())
+            sub_bytes, grand_dotdots = self._populate_dir(child, False, set(), child_parts)
             sub_cluster, _ = self._alloc_chain(bytes(sub_bytes))
             sec = self.data_start_sector + (sub_cluster - 2) * self.spc
             off = sec * SECTOR_SIZE
@@ -227,12 +328,14 @@ class Fat16PartitionBuilder:
             for gd_off in grand_dotdots:
                 struct.pack_into("<H", self.image, gd_off, sub_cluster)
             child_dotdot_offsets.append(off + 32 + 26)
-            entries.extend(self._make_dirent(sfn, 0x10, sub_cluster, 0))
+            attr = self._resolve_entry_attr(child, child_parts, is_dir=True)
+            entries.extend(self._make_dirent(sfn, attr, sub_cluster, 0))
         elif child.is_file():
             data = child.read_bytes()
             fc, sz = self._alloc_chain(data)
             entries.extend(lfn)
-            entries.extend(self._make_dirent(sfn, 0x20, fc, sz))
+            attr = self._resolve_entry_attr(child, child_parts, is_dir=False)
+            entries.extend(self._make_dirent(sfn, attr, fc, sz))
 
     def add_host_tree(self, src_dir: Path) -> None:
         if not src_dir.exists():
@@ -548,7 +651,10 @@ def list_fat16_entries(
             {
                 "name": lfn,
                 "sfn": sfn,
-                "is_dir": bool(attr & 0x10),
+                "is_dir": bool(attr & FAT_ATTR_DIRECTORY),
+                "attr": attr,
+                "hidden": bool(attr & FAT_ATTR_HIDDEN),
+                "system": bool(attr & FAT_ATTR_SYSTEM),
                 "size": size,
                 "first_cluster": clus,
             }
@@ -561,6 +667,8 @@ def export_fat16_tree(
     part_lba: int,
     out_dir: Path,
     rel_path: str = "",
+    *,
+    attrs_out: dict[str, int] | None = None,
 ) -> dict[str, int]:
     """Export a directory tree or single file from FAT16 partition into `out_dir` safely."""
     reader = _Fat16Reader.open(disk, part_lba)
@@ -575,7 +683,7 @@ def export_fat16_tree(
     parts = _split_guest_rel_path(rel_path)
 
     target_dir_bytes: bytes = root_bytes
-    single_file: tuple[str, int, int] | None = None
+    single_file: tuple[str, int, int, int] | None = None
     visited_dirs: set[int] = set()
 
     for idx, part in enumerate(parts):
@@ -602,29 +710,34 @@ def export_fat16_tree(
         else:
             if not is_last:
                 raise NotADirectoryError(f"Guest path segment {entry_name!r} is a file, not a directory")
-            single_file = (entry_name, clus, size)
+            single_file = (entry_name, attr, clus, size)
 
     if single_file is not None:
-        fname, clus, size = single_file
+        fname, attr, clus, size = single_file
         _validate_guest_entry_name(fname)
         dst = out_dir / fname
         if not dst.resolve().is_relative_to(out_resolved):
             raise ValueError(f"Unsafe output path rejected: {dst}")
         data = b"" if (size == 0 or clus < 2) else reader.read_chain(clus, size)
         dst.write_bytes(data)
+        if attrs_out is not None:
+            attrs_out[normalize_fat_rel_key((fname,))] = attr
         return {"files": 1, "dirs": 0, "bytes": len(data)}
 
     stats = {"files": 0, "dirs": 0, "bytes": 0}
 
-    def _walk_dir(raw_dir: bytes, host_dir: Path) -> None:
+    def _walk_dir(raw_dir: bytes, host_dir: Path, rel_parts: tuple[str, ...] = ()) -> None:
         host_dir.mkdir(parents=True, exist_ok=True)
         for lfn, sfn, attr, clus, size in _parse_fat_dir(raw_dir):
             if attr & 0x10 and lfn == sfn and sfn in (".", ".."):
                 continue
             safe_name = _validate_guest_entry_name(lfn)
+            child_parts = (*rel_parts, safe_name)
             dst = host_dir / safe_name
             if not dst.resolve().is_relative_to(out_resolved):
                 raise ValueError(f"Path traversal rejected while exporting {safe_name!r}")
+            if attrs_out is not None:
+                attrs_out[normalize_fat_rel_key(child_parts)] = attr
             if attr & 0x10:
                 stats["dirs"] += 1
                 if clus < 2:
@@ -633,7 +746,7 @@ def export_fat16_tree(
                 if clus in visited_dirs:
                     raise ValueError(f"Cycle detected while exporting directory cluster {clus}")
                 visited_dirs.add(clus)
-                _walk_dir(reader.read_chain(clus), dst)
+                _walk_dir(reader.read_chain(clus), dst, child_parts)
             else:
                 data = b"" if (size == 0 or clus < 2) else reader.read_chain(clus, size)
                 dst.write_bytes(data)

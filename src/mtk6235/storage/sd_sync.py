@@ -2,19 +2,27 @@
 
 from __future__ import annotations
 
+import ctypes
+import json
 import os
+import stat
+import sys
 import tempfile
-import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .disks import VirtualBlockDisk
 from .fat16 import (
+    FAT_ATTR_ARCHIVE,
+    FAT_ATTR_DIRECTORY,
+    FAT_ATTR_HIDDEN,
     SECTOR_SIZE,
     _should_skip_host_entry,
     choose_fat16_spc,
+    default_firmware_fat_attr,
     detect_fat16_geometry,
     export_fat16_tree,
+    normalize_fat_rel_key,
 )
 from .images import build_sd_fat_image
 
@@ -23,6 +31,10 @@ _DEFAULT_MIN_SECTORS = 655_360  # 320 MiB
 _MAX_FAT16B_TOTAL_SECTORS = 4_190_000  # ~2045 MiB (spc=64 时总簇数 < 65525)
 _MAX_USABLE_BYTES = 1_950 * 1024 * 1024  # 为 FAT/目录表和运行期写入预留安全余量
 _HEADROOM_BYTES = 32 * 1024 * 1024
+FAT_ATTRS_METADATA_FILENAME = ".bbk-fat-attrs.json"
+_FREEDESKTOP_HIDDEN_FILENAME = ".hidden"
+_WIN_FILE_ATTRIBUTE_HIDDEN = 0x02
+_WIN_INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
 
 
 @dataclass(frozen=True)
@@ -33,10 +45,154 @@ class SdDirSyncState:
     image_path: Path
     initial_files: dict[str, Path]
     initial_dirs: dict[str, Path]
+    initial_attrs: dict[str, int] = field(default_factory=dict)
+    initial_managed_hidden: dict[str, list[str]] = field(default_factory=dict)
 
 
 def _norm_key(rel_parts: tuple[str, ...]) -> str:
-    return "/".join(unicodedata.normalize("NFC", p).casefold() for p in rel_parts)
+    return normalize_fat_rel_key(rel_parts)
+
+
+def _load_fat_attrs_metadata(host_dir: Path) -> tuple[dict[str, int], dict[str, list[str]]]:
+    """读取宿主机目录中持久化的 FAT16 属性与托管隐藏清单；缺失或损坏时安全回退为空。"""
+    meta_path = host_dir / FAT_ATTRS_METADATA_FILENAME
+    if not meta_path.is_file() or meta_path.is_symlink():
+        return {}, {}
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}, {}
+    if not isinstance(raw, dict):
+        return {}, {}
+
+    attrs: dict[str, int] = {}
+    raw_attrs = raw.get("attrs")
+    if isinstance(raw_attrs, dict):
+        for k, v in raw_attrs.items():
+            if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 0xFF:
+                norm_k = normalize_fat_rel_key(k)
+                if norm_k:
+                    attrs[norm_k] = v
+
+    managed_hidden: dict[str, list[str]] = {}
+    raw_hidden = raw.get("managed_hidden")
+    if isinstance(raw_hidden, dict):
+        for k, names in raw_hidden.items():
+            if not isinstance(k, str) or not isinstance(names, list):
+                continue
+            norm_k = normalize_fat_rel_key(k) if k else ""
+            cleaned = [n for n in names if isinstance(n, str) and n and "/" not in n and "\\" not in n]
+            if cleaned:
+                managed_hidden[norm_k] = cleaned
+
+    return attrs, managed_hidden
+
+
+def _set_windows_hidden(path: Path, hidden: bool) -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        path_str = str(path)
+        current = int(kernel32.GetFileAttributesW(path_str))
+        if current == _WIN_INVALID_FILE_ATTRIBUTES:
+            return
+        updated = (current | _WIN_FILE_ATTRIBUTE_HIDDEN) if hidden else (current & ~_WIN_FILE_ATTRIBUTE_HIDDEN)
+        if updated != current:
+            kernel32.SetFileAttributesW(path_str, updated)
+    except (AttributeError, OSError):
+        pass
+
+
+def _set_macos_hidden(path: Path, hidden: bool) -> None:
+    if sys.platform != "darwin":
+        return
+    uf_hidden = int(getattr(stat, "UF_HIDDEN", 0))
+    chflags = getattr(os, "chflags", None)
+    if not uf_hidden or chflags is None:
+        return
+    try:
+        st = path.stat()
+        current = int(getattr(st, "st_flags", 0))
+        updated = (current | uf_hidden) if hidden else (current & ~uf_hidden)
+        if updated != current:
+            chflags(path, updated)
+    except OSError:
+        pass
+
+
+def _save_fat_attrs_metadata(
+    host_dir: Path,
+    persisted_attrs: dict[str, int],
+    managed_hidden: dict[str, list[str]],
+) -> None:
+    meta_path = host_dir / FAT_ATTRS_METADATA_FILENAME
+    if not persisted_attrs and not managed_hidden:
+        if meta_path.is_file() and not meta_path.is_symlink():
+            meta_path.unlink(missing_ok=True)
+        return
+    payload: dict[str, object] = {
+        "version": 1,
+        "attrs": dict(sorted(persisted_attrs.items())),
+    }
+    if managed_hidden:
+        payload["managed_hidden"] = {k: managed_hidden[k] for k in sorted(managed_hidden)}
+    encoded = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=False) + "\n").encode("utf-8")
+    _write_file_atomic(meta_path, encoded)
+    _set_windows_hidden(meta_path, True)
+
+
+def _sync_freedesktop_hidden_files(
+    host_root: Path,
+    current_hidden_by_dir: dict[str, list[str]],
+    prev_managed_hidden: dict[str, list[str]],
+    dir_lookup: dict[str, Path],
+    initial_dirs: dict[str, Path],
+    exported_dirs: dict[str, tuple[str, ...]],
+) -> dict[str, list[str]]:
+    """在 Linux 桌面文件管理器中通过 `.hidden` 同步 FAT 隐藏项，保留用户自定义条目。"""
+    new_managed: dict[str, list[str]] = {}
+    all_dir_keys = set(prev_managed_hidden) | set(current_hidden_by_dir)
+    for dir_key in sorted(all_dir_keys):
+        if dir_key == "":
+            parent_dir = host_root
+        else:
+            parent_dir = dir_lookup.get(dir_key) or initial_dirs.get(dir_key)
+        if parent_dir is None or not parent_dir.is_dir() or parent_dir.is_symlink():
+            continue
+        if not parent_dir.resolve().is_relative_to(host_root):
+            continue
+
+        hidden_file = parent_dir / _FREEDESKTOP_HIDDEN_FILENAME
+        existing_lines: list[str] = []
+        if hidden_file.is_file() and not hidden_file.is_symlink():
+            try:
+                existing_lines = [line for line in hidden_file.read_text(encoding="utf-8").splitlines() if line]
+            except OSError:
+                existing_lines = []
+
+        prev_set = set(prev_managed_hidden.get(dir_key, ()))
+        cur_list = sorted(set(current_hidden_by_dir.get(dir_key, ())))
+        kept_user_lines = [line for line in existing_lines if line not in prev_set]
+
+        dir_still_present = dir_key == "" or dir_key in exported_dirs
+        merged = list(kept_user_lines)
+        if dir_still_present:
+            for name in cur_list:
+                if name not in merged:
+                    merged.append(name)
+
+        if merged:
+            content = ("\n".join(merged) + "\n").encode("utf-8")
+            if not hidden_file.is_file() or hidden_file.read_bytes() != content:
+                _write_file_atomic(hidden_file, content)
+        elif hidden_file.is_file() and not hidden_file.is_symlink() and prev_set:
+            hidden_file.unlink(missing_ok=True)
+
+        if dir_still_present and cur_list:
+            new_managed[dir_key] = cur_list
+
+    return new_managed
 
 
 def _scan_host_dir(host_dir: Path) -> tuple[dict[str, Path], dict[str, Path], int]:
@@ -105,6 +261,7 @@ def pack_host_dir_to_sd_image(
     resolved_dir = host_dir.expanduser().resolve()
     resolved_img = image_path.expanduser()
     initial_files, initial_dirs, estimated_bytes = _scan_host_dir(resolved_dir)
+    initial_attrs, initial_managed_hidden = _load_fat_attrs_metadata(resolved_dir)
     total_sectors, spc = _choose_sd_geometry(
         estimated_bytes,
         min_total_sectors=min_total_sectors,
@@ -120,6 +277,7 @@ def pack_host_dir_to_sd_image(
             tmp_img,
             pack_dir=None,
             extra_tree=resolved_dir,
+            fat_attrs=initial_attrs or None,
             total_sectors=total_sectors,
             sectors_per_cluster=spc,
         )
@@ -133,6 +291,8 @@ def pack_host_dir_to_sd_image(
         image_path=resolved_img,
         initial_files=initial_files,
         initial_dirs=initial_dirs,
+        initial_attrs=initial_attrs,
+        initial_managed_hidden=initial_managed_hidden,
     )
 
 
@@ -185,7 +345,8 @@ def sync_sd_image_to_host_dir(disk: VirtualBlockDisk, state: SdDirSyncState) -> 
 
     with tempfile.TemporaryDirectory(prefix="mtk6235_sd_sync_") as td:
         exported_root = Path(td)
-        export_fat16_tree(disk, geom.part_lba, exported_root)
+        exported_attrs: dict[str, int] = {}
+        export_fat16_tree(disk, geom.part_lba, exported_root, attrs_out=exported_attrs)
 
         exported_files: dict[str, tuple[tuple[str, ...], Path]] = {}
         exported_dirs: dict[str, tuple[str, ...]] = {}
@@ -213,10 +374,12 @@ def sync_sd_image_to_host_dir(disk: VirtualBlockDisk, state: SdDirSyncState) -> 
             dir_lookup[key] = target_dir
 
         # 增量原子写回有变更或新增的文件。
+        file_lookup: dict[str, Path] = {}
         for key, (rel_parts, src_file) in exported_files.items():
             target_file = _resolve_target_path(host_root, rel_parts, dir_lookup, state.initial_files)
             if not target_file.parent.resolve().is_relative_to(host_root):
                 raise ValueError(f"拒绝越界文件写回: {target_file}")
+            file_lookup[key] = target_file
             new_bytes = src_file.read_bytes()
             if target_file.is_file() and not target_file.is_symlink():
                 try:
@@ -237,6 +400,42 @@ def sync_sd_image_to_host_dir(disk: VirtualBlockDisk, state: SdDirSyncState) -> 
                     orig_file.unlink(missing_ok=True)
                     stats["deleted_files"] += 1
 
+        # 收集需要持久化的 FAT16 属性与宿主机侧隐藏状态（在清理空目录前先处理托管的 `.hidden`）。
+        persisted_attrs: dict[str, int] = {}
+        current_hidden_by_dir: dict[str, list[str]] = {}
+        prev_hidden_keys = {k for k, v in state.initial_attrs.items() if v & FAT_ATTR_HIDDEN}
+
+        def _record_entry_attr(key: str, rel_parts: tuple[str, ...], target_path: Path, *, is_dir: bool) -> None:
+            default_std = FAT_ATTR_DIRECTORY if is_dir else FAT_ATTR_ARCHIVE
+            attr = exported_attrs.get(key, default_std)
+            fw_default = default_firmware_fat_attr(rel_parts, is_dir=is_dir)
+            if attr != default_std or (fw_default is not None and attr != fw_default):
+                persisted_attrs[key] = attr
+
+            want_hidden = bool(attr & FAT_ATTR_HIDDEN)
+            if want_hidden:
+                parent_key = _norm_key(rel_parts[:-1]) if len(rel_parts) > 1 else ""
+                current_hidden_by_dir.setdefault(parent_key, []).append(target_path.name)
+            if want_hidden or key in prev_hidden_keys:
+                _set_windows_hidden(target_path, want_hidden)
+                _set_macos_hidden(target_path, want_hidden)
+
+        for key, rel_parts in exported_dirs.items():
+            _record_entry_attr(key, rel_parts, dir_lookup[key], is_dir=True)
+        for key, (rel_parts, _src_file) in exported_files.items():
+            _record_entry_attr(key, rel_parts, file_lookup[key], is_dir=False)
+
+        new_managed_hidden: dict[str, list[str]] = {}
+        if sys.platform.startswith("linux"):
+            new_managed_hidden = _sync_freedesktop_hidden_files(
+                host_root,
+                current_hidden_by_dir,
+                state.initial_managed_hidden,
+                dir_lookup,
+                state.initial_dirs,
+                exported_dirs,
+            )
+
         # 自底向上清理被手机删除且已为空的目录（若内含隐藏文件，rmdir 会自动跳过）。
         for key in sorted(state.initial_dirs, key=lambda k: k.count("/"), reverse=True):
             if key in exported_dirs:
@@ -249,5 +448,7 @@ def sync_sd_image_to_host_dir(disk: VirtualBlockDisk, state: SdDirSyncState) -> 
                         stats["deleted_dirs"] += 1
                     except OSError:
                         pass
+
+        _save_fat_attrs_metadata(host_root, persisted_attrs, new_managed_hidden)
 
     return stats

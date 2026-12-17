@@ -122,10 +122,11 @@ def _cmd_sd_import(args: argparse.Namespace) -> int:
 
     with tempfile.TemporaryDirectory() as td:
         staging = Path(td) / "staging"
+        preserved_attrs: dict[str, int] = {}
         with VirtualBlockDisk(image_path) as disk:
             orig_total_sectors = disk.total_sectors
             geom = detect_fat16_geometry(disk)
-            export_fat16_tree(disk, geom.part_lba, staging)
+            export_fat16_tree(disk, geom.part_lba, staging, attrs_out=preserved_attrs)
 
         staging_resolved = staging.resolve()
         dest_base = staging.joinpath(*dest_parts) if dest_parts else staging
@@ -168,6 +169,7 @@ def _cmd_sd_import(args: argparse.Namespace) -> int:
                 tmp_img,
                 pack_dir=None,
                 extra_tree=staging,
+                fat_attrs=preserved_attrs,
                 total_sectors=orig_total_sectors,
                 sectors_per_cluster=target_spc,
             )

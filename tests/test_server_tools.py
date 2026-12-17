@@ -154,6 +154,54 @@ def test_sd_create_export_and_import_roundtrip_with_chinese_lfn(
         assert {e["name"] for e in entries} == {"华语", "bonus_track.wav"}
 
 
+def test_sd_import_preserves_existing_fat_attributes(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from mtk6235.storage.fat16 import (
+        FAT_ATTR_DIRECTORY,
+        FAT_ATTR_HIDDEN,
+        FAT_ATTR_SYSTEM,
+    )
+    from mtk6235.storage.images import build_sd_fat_image
+
+    seed = tmp_path / "seed"
+    (seed / "@JAVA").mkdir(parents=True)
+    (seed / "@JAVA" / "0.jar").write_bytes(b"JAR")
+    (seed / "SAT").mkdir()
+    (seed / "DeviceInfo.xml").write_bytes(b"<dev/>")
+
+    sd_img = tmp_path / "sd.img"
+    build_sd_fat_image(
+        sd_img,
+        extra_tree=seed,
+        fat_attrs={
+            "@java": FAT_ATTR_DIRECTORY | FAT_ATTR_HIDDEN | FAT_ATTR_SYSTEM,
+            "sat": FAT_ATTR_DIRECTORY | FAT_ATTR_HIDDEN,
+            "deviceinfo.xml": FAT_ATTR_HIDDEN,
+        },
+        total_sectors=40_000,
+        sectors_per_cluster=4,
+    )
+
+    new_file = tmp_path / "readme.txt"
+    new_file.write_bytes(b"hello")
+    rc, res = _run_tool_json(
+        capsys,
+        ["sd", "import", "--image", str(sd_img), "--source", str(new_file), "--json"],
+    )
+    assert rc == 0
+    assert res["ok"] is True
+
+    with VirtualBlockDisk(sd_img) as disk:
+        geom = detect_fat16_geometry(disk)
+        root = {e["name"]: e for e in list_fat16_entries(disk, geom.part_lba)}
+        assert root["@JAVA"]["attr"] == (FAT_ATTR_DIRECTORY | FAT_ATTR_HIDDEN | FAT_ATTR_SYSTEM)
+        assert root["SAT"]["attr"] == (FAT_ATTR_DIRECTORY | FAT_ATTR_HIDDEN)
+        assert root["DeviceInfo.xml"]["attr"] == FAT_ATTR_HIDDEN
+        assert root["readme.txt"]["hidden"] is False
+
+
 def test_sd_tools_reject_path_traversal_and_malformed_fat_entries(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
