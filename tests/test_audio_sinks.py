@@ -47,7 +47,14 @@ def media_hooks():
         emit_control=lambda kind, body: events.append((kind, body)) or len(events),
         emit_audio_load=lambda *_: 1, query_has=False, async_decode=False,
     )
-    song = _make_wav(440, 880, 100)
+    # Why: 覆盖恢复测试中 6000ms / 12000ms 偏移切片，确保无 ffmpeg/pyav 的纯单测环境也可通过 _slice_pcm_wav。
+    song_buf = io.BytesIO()
+    with wave.open(song_buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE)
+        wf.writeframes(b"\x00\x00" * (SAMPLE_RATE * 15))
+    song = song_buf.getvalue()
     ring = _make_wav(660, 990, 100)
     files = {"E:/song.wav": song, "E:/ring.wav": ring}
     ctrl = install_audio_hooks(hooks, syms, files.get, sink=sink, get_ticks=lambda: ticks[0])
@@ -70,7 +77,7 @@ def media_hooks():
     assert events.pop()[1]["ch"] == 3
     ticks[0] += 1300
     assert progress() == 6000
-    yield ctrl, call, progress, ticks, events, len(song)
+    yield ctrl, call, progress, ticks, events, len(ring)
     ctrl.shutdown()
 
 
