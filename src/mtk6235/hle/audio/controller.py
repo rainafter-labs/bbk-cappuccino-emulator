@@ -81,6 +81,9 @@ class AudioController:
         self.events: list[str] = []
         self._last_media_sig: tuple[bytes, int, int] | None = None
         self._last_media_ts: float = 0.0
+        # 内置铃声和字符串音频复用 SND 通道，不参与文件播放的计时和去重。
+        self._buffer_sig: tuple[int | None, bytes, int] | None = None
+        self._buffer_ts = 0.0
         self._media_active: bool = False
         self._media_paused: bool = False
         self._media_base_ms: int = 0
@@ -194,13 +197,34 @@ class AudioController:
             encoded=guest_path.lower().endswith(_ENCODED_SUFFIXES),
         )
 
-    def play_media_buffer(self, data: bytes, *, loops: int = 0, loop: bool | None = None) -> None:
+    def play_media_buffer(
+        self, data: bytes, *, sound_id: int | None = None, loops: int = 0, loop: bool | None = None
+    ) -> None:
         self.events.append(f"MEDIA_PlayBuffer({len(data)})")
+        if not self.backend.enabled or not data:
+            return
         effective_loops = (-1 if loop else 0) if loop is not None else loops
-        self._play_dedup_media(data, loops=effective_loops)
+        sig = (sound_id, hashlib.sha256(data).digest(), effective_loops)
+        now = time.monotonic()
+        if sig == self._buffer_sig and now - self._buffer_ts < 0.5:
+            return
+        self._buffer_sig = sig
+        self._buffer_ts = now
+        self.backend.play_media_bytes_async(_CH_SND, data, volume=self.media_volume, loops=effective_loops)
+
+    def stop_media_buffer(self, sound_id: int | None = None) -> None:
+        # 固件也会清理未实际播放的提示音，例如解锁时的 0x0A。
+        if self._buffer_sig is None or self._buffer_sig[0] != sound_id:
+            return
+        self._buffer_sig = None
+        self.events.append(f"MEDIA_StopBuffer({sound_id})")
+        self.backend.stop_channel(_CH_SND)
 
     def pause_media(self) -> None:
         self.events.append("MEDIA_Pause")
+        if not self._media_active and self._buffer_sig is not None:
+            self.backend.pause_channel(_CH_SND)
+            return
         if self._media_active and not self._media_paused:
             self._media_base_ms = self.get_media_progress_ms()
             self._media_paused = True
@@ -208,6 +232,9 @@ class AudioController:
 
     def resume_media(self) -> None:
         self.events.append("MEDIA_Resume")
+        if not self._media_active and self._buffer_sig is not None:
+            self.backend.unpause_channel(_CH_SND)
+            return
         if self._media_active and self._media_paused:
             self._media_start_tick = self._current_tick()
             self._media_paused = False
@@ -222,6 +249,7 @@ class AudioController:
         self._media_start_tick = 0
         self.backend.stop_channel(_CH_MEDIA)
         if stop_all:
+            self._buffer_sig = None
             self.backend.stop_channel(_CH_KEYTONE)
             self.backend.stop_channel(_CH_TONE)
             self.backend.stop_channel(_CH_BGM)
@@ -285,6 +313,7 @@ class AudioController:
     def play_snd_buffer(self, data: bytes, repeats: int) -> None:
         self.events.append(f"SND_PlayBuffer({len(data)},rep={repeats})")
         if self.backend.enabled and data:
+            self._buffer_sig = None
             self.backend.play_media_bytes_async(
                 _CH_SND,
                 data,
@@ -298,6 +327,7 @@ class AudioController:
             return
         raw = self._read_guest_file(guest_path)
         if raw:
+            self._buffer_sig = None
             self.backend.play_media_bytes_async(
                 _CH_SND,
                 raw,
@@ -306,6 +336,8 @@ class AudioController:
             )
 
     def stop_snd(self) -> None:
+        if self._buffer_sig is not None:
+            return
         self.events.append("SND_Stop")
         self.backend.stop_channel(_CH_SND)
 
@@ -461,21 +493,48 @@ def install_audio_hooks(
 
     _reg_pass("mdi_audio_play_file_portion_with_vol_path", _on_audio_play_portion)
 
+    # 只有进入 MED 旋律播放路径的 ID 才对应后续字节流。MMI 发出的按键音请求可能被过滤。
+    melody_id: int | None = None
+
+    def _on_melody_id(uc: Uc, _a: int) -> None:
+        nonlocal melody_id
+        melody_id = uc.reg_read(UC_ARM_REG_R0)
+
+    def _clear_melody_id(_uc: Uc, _a: int) -> None:
+        nonlocal melody_id
+        melody_id = None
+
+    _reg_pass("aud_melody_play_by_id", _on_melody_id)
+    _reg_pass("aud_melody_play_by_string", _clear_melody_id)
+    _reg_pass("aud_melody_play_by_name", _clear_melody_id)
+
     def _on_med_play_stream(uc: Uc, _a: int) -> None:
         ptr, length, play_style, _ = hooks.read_args4(uc)
         data = _read_guest_buf(uc, ptr, length)
         if data is not None:
-            ctrl.play_media_buffer(data, loops=_play_style_loops(play_style))
+            ctrl.play_media_buffer(data, sound_id=melody_id, loops=_play_style_loops(play_style))
 
     _reg_pass("aud_media_play_byte_stream", _on_med_play_stream)
     _reg_pass("aud_melody_play_smf", _on_med_play_stream)
     _reg_pass("aud_melody_play_imy", _on_med_play_stream)
 
+    def _on_stop_id(uc: Uc, _a: int) -> None:
+        nonlocal melody_id
+        sound_id = uc.reg_read(UC_ARM_REG_R0)
+        ctrl.stop_media_buffer(sound_id)
+        if melody_id == sound_id:
+            melody_id = None
+
+    def _on_stop_all(_uc: Uc, _a: int) -> None:
+        nonlocal melody_id
+        melody_id = None
+        ctrl.stop_media(stop_all=True)
+
     _reg_pass("mdi_audio_stop_file", lambda _uc, _a: ctrl.stop_media(stop_all=False))
-    _reg_pass("mdi_audio_stop_string", lambda _uc, _a: ctrl.stop_media(stop_all=False))
-    _reg_pass("mdi_audio_stop_id", lambda _uc, _a: ctrl.stop_media(stop_all=False))
+    _reg_pass("mdi_audio_stop_string", lambda _uc, _a: ctrl.stop_media_buffer())
+    _reg_pass("mdi_audio_stop_id", _on_stop_id)
     _reg_pass("aud_media_stop_req_hdlr", lambda _uc, _a: ctrl.stop_media(stop_all=False))
-    _reg_pass("mdi_audio_stop_all", lambda _uc, _a: ctrl.stop_media(stop_all=True))
+    _reg_pass("mdi_audio_stop_all", _on_stop_all)
     _reg_pass("mdi_audio_pause", lambda _uc, _a: ctrl.pause_media())
     _reg_pass("mdi_audio_resume", lambda _uc, _a: ctrl.resume_media())
 

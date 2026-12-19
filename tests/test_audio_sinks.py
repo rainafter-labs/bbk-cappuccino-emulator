@@ -11,8 +11,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from unicorn import UC_ARCH_ARM, UC_MODE_ARM, Uc
+from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3
 
-from mtk6235.hle.audio.controller import AudioController
+from mtk6235.firmware.symbols import Symbol, SymbolTable
+from mtk6235.hle.audio.controller import AudioController, install_audio_hooks
+from mtk6235.hle.hooks import HookManager
 from mtk6235.hle.audio.sinks import AudioSink, NullAudioSink, ProtocolSink, PygameSink
 from mtk6235.hle.audio.synth import SAMPLE_RATE, _pcm_to_wav, synthesize_dual_tone
 from mtk6235.server.protocol import MsgKind
@@ -21,6 +25,119 @@ from mtk6235.server.protocol import MsgKind
 def _make_wav(freq1: int = 440, freq2: int = 880, dur_ms: int = 50) -> bytes:
     pcm = synthesize_dual_tone(freq1, freq2, dur_ms, gain=0.4, sample_rate=SAMPLE_RATE)
     return _pcm_to_wav(pcm, sample_rate=SAMPLE_RATE)
+
+
+@pytest.fixture
+def media_hooks():
+    # 通过实际注册的固件回调验证通道与进度，避免仅测试控制器而漏掉错误的钩子映射。
+    names = [
+        "mdi_audio_play_file_portion_with_vol_path", "mdi_audio_stop_file", "mdi_audio_stop_id",
+        "mdi_audio_stop_string", "mdi_audio_stop_all", "mdi_audio_pause", "mdi_audio_resume",
+        "aud_melody_play_by_id", "aud_melody_play_by_string", "aud_media_play_byte_stream",
+        "mdi_audio_snd_stop", "KT_Play", "KT_Stop", "media_aud_get_progress_time",
+    ]
+    syms = SymbolTable([Symbol(0x1000 + 4 * i, "T", name) for i, name in enumerate(names)])
+    uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+    uc.mem_map(0x1000, 0x10000)
+    hooks = HookManager(uc)
+    events = []
+    ticks = [0]
+    sink = ProtocolSink(
+        emit_control=lambda kind, body: events.append((kind, body)) or len(events),
+        emit_audio_load=lambda *_: 1, query_has=False, async_decode=False,
+    )
+    song = _make_wav()
+    ctrl = install_audio_hooks(hooks, syms, lambda _: song, sink=sink, get_ticks=lambda: ticks[0])
+    uc.mem_write(0x2000, "E:/song.wav\0".encode("utf-16le"))
+    uc.mem_write(0x3000, song)
+
+    def call(name, *args):
+        for reg, arg in zip((UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3), args):
+            uc.reg_write(reg, arg)
+        entry = hooks._hooks[syms.require(name)]
+        entry.callback(uc, entry.addr)
+
+    def progress():
+        call("media_aud_get_progress_time", 0, 0x2800)
+        return int.from_bytes(uc.mem_read(0x2800, 4), "little")
+
+    call("mdi_audio_play_file_portion_with_vol_path", 0x2000, 0, 0, 2)
+    assert events.pop()[1]["ch"] == 3
+    ticks[0] += 1300
+    assert progress() == 6000
+    yield ctrl, call, progress, ticks, events, len(song)
+    ctrl.shutdown()
+
+
+def test_unlock_and_sound_settings_do_not_stop_background_song(media_hooks):
+    _, call, progress, ticks, events, _ = media_hooks
+    for sound_id in (0x0A, 0x0C):
+        for _ in range(10):
+            call("KT_Play", 1200, 0, 100)
+            call("KT_Stop")
+        call("mdi_audio_stop_id", sound_id)
+        call("mdi_audio_stop_string")
+        ticks[0] += 1300
+    assert progress() == 18000
+    assert all(body["ch"] == 0 for _, body in events)
+    call("mdi_audio_pause")
+    call("mdi_audio_stop_id", 0x0A)
+    ticks[0] += 1300
+    assert progress() == 18000
+    call("mdi_audio_resume")
+    ticks[0] += 1300
+    assert progress() == 24000
+    call("mdi_audio_stop_file")
+    assert progress() == 0
+    assert events[-1] == (MsgKind.AUDIO_STOP, {"ch": 3})
+
+
+def test_preview_and_snd_ownership_is_independent_of_song(media_hooks):
+    ctrl, call, progress, ticks, events, size = media_hooks
+    for sound_id in (0x97, 0x98):
+        call("aud_melody_play_by_id", sound_id)
+        call("aud_media_play_byte_stream", 0x3000, size, 1)
+        kind, body = events.pop()
+        assert kind == MsgKind.AUDIO_PLAY and body["ch"] == 7 and body["loops"] == -1
+        call("mdi_audio_stop_id", 0x0C)
+        call("mdi_audio_stop_string")
+        call("mdi_audio_snd_stop")
+        assert not events
+        call("mdi_audio_stop_id", sound_id)
+        call("mdi_audio_stop_id", sound_id)
+        assert events == [(MsgKind.AUDIO_STOP, {"ch": 7})]
+        events.clear()
+    call("aud_melody_play_by_string")
+    call("aud_media_play_byte_stream", 0x3000, size, 2)
+    call("mdi_audio_stop_string")
+    assert events[-1] == (MsgKind.AUDIO_STOP, {"ch": 7})
+    ctrl.play_snd_buffer(_make_wav(), 1)
+    events.clear()
+    call("mdi_audio_stop_id", 0x98)
+    call("mdi_audio_stop_string")
+    assert not events
+    call("mdi_audio_snd_stop")
+    assert events == [(MsgKind.AUDIO_STOP, {"ch": 7})]
+    ticks[0] += 1300
+    assert progress() == 12000
+    call("mdi_audio_stop_all")
+    assert progress() == 0
+    assert (MsgKind.AUDIO_STOP, {"ch": 3}) in events
+
+
+def test_standalone_preview_can_pause_and_stop_after_music(media_hooks):
+    _, call, progress, _, events, size = media_hooks
+    call("mdi_audio_stop_file")
+    call("aud_melody_play_by_id", 0x97)
+    call("aud_media_play_byte_stream", 0x3000, size, 1)
+    events.clear()
+    call("mdi_audio_pause")
+    call("mdi_audio_resume")
+    call("mdi_audio_stop_id", 0x97)
+    assert events == [(kind, {"ch": 7}) for kind in (
+        MsgKind.AUDIO_PAUSE, MsgKind.AUDIO_RESUME, MsgKind.AUDIO_STOP
+    )]
+    assert progress() == 0
 
 
 def test_protocol_sink_and_audio_module_do_not_import_pygame() -> None:
