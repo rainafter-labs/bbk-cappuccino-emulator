@@ -102,7 +102,8 @@ _EXCLUDES = [
     "_bz2",
     "multiprocessing",
     "asyncio",
-    "concurrent",
+    # Why: ProtocolSink 使用 concurrent.futures.Future 跨线程等待音频查询结果，仅排除未使用的进程池子模块。
+    "concurrent.futures.process",
     "ftplib",
     "imaplib",
     "poplib",
