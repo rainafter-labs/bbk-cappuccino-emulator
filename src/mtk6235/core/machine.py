@@ -168,6 +168,11 @@ class MT6235Machine:
                 if config_dir is not None
                 else (nand_cfg.factory_archive or resolve_factory_archive(self.firmware_dir))
             )
+            if config_dir is None and archive is None:
+                print(
+                    f"[NAND] Warning: no factory config/ or archive found in {self.firmware_dir}; "
+                    "built-in Java/UC/QQ apps may lack preinstalled data."
+                )
             build_nand_fat_image(
                 nand_path,
                 archive_path=archive,
@@ -669,6 +674,7 @@ class MT6235Machine:
             self._sync_pc_from_uc()
             if self.diag.fatal_error is None:
                 self.diag.fatal_error = f"UcError at PC=0x{self.pc:08x}: {exc}"
+                print(f"[FATAL] {self.diag.fatal_error}\n{format_regs(self.uc, self.syms)}")
             return False, used
 
         if self.hooks.unhandled_intr is not None:
@@ -678,6 +684,7 @@ class MT6235Machine:
             self.pc = intr_pc
             if self.diag.fatal_error is None:
                 self.diag.fatal_error = f"Unhandled interrupt {intno} at PC=0x{intr_pc:08x}"
+                print(f"[FATAL] {self.diag.fatal_error}\n{format_regs(self.uc, self.syms)}")
             return False, used
 
         if self.diag.fatal_error is not None:
@@ -693,6 +700,7 @@ class MT6235Machine:
                 self._sync_pc_from_uc()
                 if self.diag.fatal_error is None:
                     self.diag.fatal_error = f"UcError during step-over at PC=0x{self.pc:08x}: {exc}"
+                    print(f"[FATAL] {self.diag.fatal_error}\n{format_regs(self.uc, self.syms)}")
                 return False, 64
             if self.diag.fatal_error is not None:
                 self.total_steps += 64
