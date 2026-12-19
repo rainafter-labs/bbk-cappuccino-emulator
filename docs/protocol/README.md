@@ -110,7 +110,7 @@
 | `0x8D` | `pong` | MsgPack | `{ts?: float}` | 心跳响应 |
 | `0x8E` | `shutdown_ack` | MsgPack | `{flushed: bool}` | 确认 `machine.close()` 与虚拟磁盘刷盘已完成 |
 | `0x90` | `audio_has` | MsgPack | `{id: str}` | 查询前端 LRU 缓存是否已存在指定 64 位 hex SHA-256 音频对象 |
-| `0x91` | `audio_load` | Binary | `>32sB`（`digest32`, `fmt`）+ `audio_bytes` | 完整 WAV（`fmt=0`）或协商后的 WAV 分块（`fmt=1`），`id = digest32.hex()` |
+| `0x91` | `audio_load` | Binary | `>32sB`（`digest32`, `fmt`）+ `audio_bytes` | WAV（完整 0、分块 1）或压缩音频原始文件（完整 2、分块 3），`id = digest32.hex()` |
 | `0x92` | `audio_play` | MsgPack | `{ch: int, id: str, volume: float, loops: int, offset_ms: int}` | 在通道 `ch`（`0..7`）播放音频；`loops=-1` 无限循环，`0` 单次，`N>0` 额外重复 `N` 次 |
 | `0x93` | `audio_pause` | MsgPack | `{ch: int}` | 暂停通道 `ch` |
 | `0x94` | `audio_resume` | MsgPack | `{ch: int}` | 恢复通道 `ch` |
@@ -137,7 +137,9 @@
 ### 6.3 音频时钟与进度同步约定
 
 - 媒体播放进度始终以模拟器 **TDMA 时钟**（`4.6153846 ms/tick`）为准。
-- 单帧可容纳的 WAV（最多 16 MiB 减 33 B）始终使用 `fmt=0`。当 `hello` 和 `hello_ack` 的 `capabilities` 均包含 `audio_wav_chunks` 时，超过单帧的 WAV 可分块传输，整首上限 128 MiB。超出协商上限时返回非致命错误 `audio_too_large`，不发送播放指令。
-- `fmt=1` 的 `audio_bytes` 为 `>II`（整首 WAV 字节数、从零开始的字节偏移）加原始分块。所有分块共用完整 WAV 的 SHA-256，按偏移连续发送，每块数据长 16 MiB 减 41 B，尾块取剩余长度。同一连接同时只重组一个对象，收齐后才向音频引擎交付完整 WAV，再处理 `audio_play`。拒绝越界、错序、截断和混用不同 ID 的续块，连接结束时释放未完成的缓冲区。
+- 仅使用 `hello` 与 `hello_ack` 共同声明的能力。双方支持 `audio_encoded` 时，固件请求整曲播放的 MP3、MP2、AAC、M4A、WMA、AMR、AWB 文件按原始字节传输（`fmt=2`）。曲目识别仍由固件负责。未协商直传、指定时间片段、MIDI、iMelody 和合成音沿用模拟器侧 WAV 路径（`fmt=0`）。
+- 直传时，Sidecar 在 `audio_load` 之后发送 `audio_has`，桌面端等待 Web Audio 解码完成才回复 `audio_has_reply`。命中后按原通道、音量和循环次数发送 `audio_play`。失败或 5 秒未收到确认时，Sidecar 使用原始数据解码为 WAV，以新摘要加载，避免重复播放。两端解码都失败时返回非致命错误 `audio_decode_failed`。重播已知曲目时先查询桌面缓存。
+- 单帧数据上限为 16 MiB 减 33 B。双方支持 `audio_wav_chunks` 时，超过单帧的 WAV 使用 `fmt=1`，同时支持 `audio_encoded` 时压缩文件可使用 `fmt=3`。整首上限 128 MiB。超出协商上限的压缩文件走 WAV 回退，WAV 仍超限则返回非致命错误 `audio_too_large`，不发送播放指令。
+- 分块的 `audio_bytes` 为 `>II`（完整文件字节数、从零开始的字节偏移）加原始分块。所有分块共用完整文件的 SHA-256，按偏移连续发送，每块数据长 16 MiB 减 41 B，尾块取剩余长度。同一连接同时只重组一个对象，收齐后才向音频引擎交付完整文件。拒绝越界、错序、截断和混用不同 ID 或格式的续块，连接结束时释放未完成的缓冲区。
 - 固件侧钩子符号 `media_aud_get_progress_time` 与 `media_aud_set_progress_time` 分别对应 Python 侧 `AudioController.get_media_progress_ms` 与 `AudioController.set_media_progress_ms`（见 [src/mtk6235/hle/audio/controller.py](../../src/mtk6235/hle/audio/controller.py)）。
 - `ProtocolSink` 仅转发播放控制指令与音频资源，不得绕开或篡改上述 TDMA 进度追踪逻辑；模拟器暂停时通过 `audio_pause` 同步前端，发生 seek 时由控制器与通道重放协同对齐。

@@ -675,8 +675,10 @@ def test_play_media_file_portion_uses_millisecond_range() -> None:
         end_ms: int = 0,
         loops: int = 0,
         loop: bool | None = None,
+        encoded: bool = False,
     ) -> None:
         del volume, loop
+        assert not encoded
         calls.append((channel_idx, raw_bytes, start_ms, end_ms, loops))
 
     ctrl.backend.play_media_bytes_async = fake_play  # type: ignore[method-assign]

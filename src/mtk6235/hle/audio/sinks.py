@@ -6,6 +6,7 @@ import hashlib
 import io
 import threading
 from collections import OrderedDict
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, Callable, Protocol, runtime_checkable
 
@@ -35,6 +36,7 @@ class AudioSink(Protocol):
         end_ms: int = 0,
         loops: int = 0,
         loop: bool | None = None,
+        encoded: bool = False,
     ) -> None: ...
 
     def pause_channel(self, channel_idx: int) -> None: ...
@@ -122,6 +124,7 @@ class PygameSink:
         end_ms: int = 0,
         loops: int = 0,
         loop: bool | None = None,
+        encoded: bool = False,
     ) -> None:
         effective_loops = (-1 if loop else 0) if loop is not None else loops
         vol = max(0.0, min(1.0, float(volume)))
@@ -240,8 +243,9 @@ class NullAudioSink:
         end_ms: int = 0,
         loops: int = 0,
         loop: bool | None = None,
+        encoded: bool = False,
     ) -> None:
-        del channel_idx, raw_bytes, volume, start_ms, end_ms, loops, loop
+        del channel_idx, raw_bytes, volume, start_ms, end_ms, loops, loop, encoded
 
     def pause_channel(self, channel_idx: int) -> None:
         del channel_idx
@@ -274,6 +278,8 @@ class ProtocolSink:
         emit_control: Callable[[Any, dict[str, Any]], int] | None = None,
         emit_audio_load: Callable[[str, bytes], int] | None = None,
         wav_chunks: bool = False,
+        encoded_audio: bool = False,
+        decode_timeout_s: float = 5.0,
         enabled: bool = True,
         sample_rate: int = SAMPLE_RATE,
         soundfont_path: str | Path | None = None,
@@ -285,17 +291,32 @@ class ProtocolSink:
         async_decode: bool = True,
     ) -> None:
         from ...server.protocol import (
+            AUDIO_FMT_ENCODED,
+            AUDIO_FMT_ENCODED_CHUNK,
             AUDIO_FMT_WAV,
             AUDIO_FMT_WAV_CHUNK,
             MAX_INLINE_WAV_BYTES,
             MAX_WAV_BYTES,
             MsgKind,
-            iter_wav_chunks,
+            iter_audio_chunks,
         )
 
         self._MsgKind = MsgKind
         self._max_wav_bytes = MAX_WAV_BYTES if wav_chunks else MAX_INLINE_WAV_BYTES
         self._inline_limit = MAX_INLINE_WAV_BYTES
+        self._encoded_audio = encoded_audio and transport is not None and query_has
+        self._decode_timeout_s = decode_timeout_s
+
+        def send_audio(aid: str, data: bytes, *, encoded: bool = False) -> int:
+            if len(data) <= MAX_INLINE_WAV_BYTES:
+                fmt = AUDIO_FMT_ENCODED if encoded else AUDIO_FMT_WAV
+                return transport.send_audio_load(aid, data, fmt=fmt)
+            fmt = AUDIO_FMT_ENCODED_CHUNK if encoded else AUDIO_FMT_WAV_CHUNK
+            for chunk in iter_audio_chunks(data):
+                seq = transport.send_audio_load(aid, chunk, fmt=fmt)
+            return seq
+
+        self._send_audio = send_audio
         if emit_control is None:
             if transport is None:
                 raise ValueError("ProtocolSink requires either transport or emit_control")
@@ -304,12 +325,7 @@ class ProtocolSink:
             if transport is None:
                 raise ValueError("ProtocolSink requires either transport or emit_audio_load")
 
-            def emit_audio_load(aid: str, wav: bytes) -> int:
-                if len(wav) <= MAX_INLINE_WAV_BYTES:
-                    return transport.send_audio_load(aid, wav, fmt=AUDIO_FMT_WAV)
-                for chunk in iter_wav_chunks(wav):
-                    seq = transport.send_audio_load(aid, chunk, fmt=AUDIO_FMT_WAV_CHUNK)
-                return seq
+            emit_audio_load = send_audio
 
         self._emit_control = emit_control
         self._emit_audio_load = emit_audio_load
@@ -330,8 +346,9 @@ class ProtocolSink:
         self._known_ids: OrderedDict[str, None] = OrderedDict()
 
         self._has_lock = threading.Lock()
-        self._pending_has: dict[str, list[threading.Event]] = {}
-        self._has_results: dict[str, bool] = {}
+        self._pending_has: dict[str, list[Future[bool]]] = {}
+        self._paused: set[int] = set()
+        self._deferred: dict[int, dict[str, Any]] = {}
 
     def _remember_id(self, audio_id: str) -> None:
         self._known_ids[audio_id] = None
@@ -342,10 +359,30 @@ class ProtocolSink:
     def resolve_has_reply(self, audio_id: str, has_val: bool) -> None:
         """Resolve an outstanding `audio_has` query from incoming `audio_has_reply`."""
         with self._has_lock:
-            self._has_results[audio_id] = bool(has_val)
-            waiters = self._pending_has.pop(audio_id, [])
-        for ev in waiters:
-            ev.set()
+            waiters = self._pending_has.get(audio_id)
+            if waiters:
+                waiters.pop(0).set_result(has_val)
+                if not waiters:
+                    del self._pending_has[audio_id]
+
+    def _query_audio(self, audio_id: str, timeout: float) -> bool:
+        reply: Future[bool] = Future()
+        with self._has_lock:
+            if self._closed:
+                return False
+            self._pending_has.setdefault(audio_id, []).append(reply)
+        try:
+            self._emit_control(self._MsgKind.AUDIO_HAS, {"id": audio_id})
+            return reply.result(timeout=timeout)
+        except TimeoutError:
+            return False
+        finally:
+            with self._has_lock:
+                waiters = self._pending_has.get(audio_id)
+                if waiters and reply in waiters:
+                    waiters.remove(reply)
+                    if not waiters:
+                        del self._pending_has[audio_id]
 
     def _remote_has_audio(self, audio_id: str) -> bool:
         with self._lock:
@@ -356,20 +393,7 @@ class ProtocolSink:
         if not self.query_has or self.has_timeout_s <= 0.0:
             return False
 
-        ev = threading.Event()
-        with self._has_lock:
-            self._has_results.pop(audio_id, None)
-            self._pending_has.setdefault(audio_id, []).append(ev)
-
-        self._emit_control(self._MsgKind.AUDIO_HAS, {"id": audio_id})
-        signaled = ev.wait(timeout=self.has_timeout_s)
-        with self._has_lock:
-            waiters = self._pending_has.get(audio_id)
-            if waiters and ev in waiters:
-                waiters.remove(ev)
-                if not waiters:
-                    self._pending_has.pop(audio_id, None)
-            has_val = self._has_results.pop(audio_id, False) if signaled else False
+        has_val = self._query_audio(audio_id, self.has_timeout_s)
 
         if has_val:
             with self._lock:
@@ -412,21 +436,47 @@ class ProtocolSink:
                     if refresh_cache:
                         self._known_ids.clear()
                     self._remember_id(audio_id)
+
+        self._play_loaded(channel_idx, audio_id, volume, loops, offset_ms, expected_gen)
+
+    def _play_loaded(
+        self, channel_idx: int, audio_id: str, volume: float, loops: int, offset_ms: int, expected_gen: int | None
+    ) -> None:
         with self._lock:
             if self._closed:
                 return
             if expected_gen is not None and self._channel_gen.get(channel_idx) != expected_gen:
                 return
-            self._emit_control(
-                self._MsgKind.AUDIO_PLAY,
-                {
-                    "ch": int(channel_idx),
-                    "id": audio_id,
-                    "volume": max(0.0, min(1.0, float(volume))),
-                    "loops": int(loops),
-                    "offset_ms": max(0, int(offset_ms)),
-                },
-            )
+            body = {
+                "ch": int(channel_idx),
+                "id": audio_id,
+                "volume": max(0.0, min(1.0, float(volume))),
+                "loops": int(loops),
+                "offset_ms": max(0, int(offset_ms)),
+            }
+            if channel_idx in self._paused:
+                self._deferred[channel_idx] = body
+            else:
+                self._emit_control(self._MsgKind.AUDIO_PLAY, body)
+
+    def _load_encoded(self, channel: int, gen: int, raw: bytes) -> str | None:
+        audio_id = hashlib.sha256(raw).hexdigest()
+        with self._lock:
+            known = audio_id in self._known_ids
+        if known and self._query_audio(audio_id, self.has_timeout_s):
+            return audio_id
+        with self._lock:
+            if self._closed or self._channel_gen[channel] != gen:
+                return None
+            self._send_audio(audio_id, raw, encoded=True)
+            # 解码后的曲目可能挤出整个桌面缓存。
+            self._known_ids.clear()
+        # 桌面在解码结束后才回复，等待期间不占用通道锁。
+        if not self._query_audio(audio_id, self._decode_timeout_s):
+            return None
+        with self._lock:
+            self._remember_id(audio_id)
+        return audio_id
 
     def play_pcm(self, channel_idx: int, pcm_bytes: bytes, *, volume: float = 0.5, loops: int = 0) -> None:
         if not self.enabled or not pcm_bytes or self._closed:
@@ -447,6 +497,7 @@ class ProtocolSink:
         end_ms: int = 0,
         loops: int = 0,
         loop: bool | None = None,
+        encoded: bool = False,
     ) -> None:
         if not self.enabled or not raw_bytes or self._closed:
             return
@@ -454,8 +505,19 @@ class ProtocolSink:
         with self._lock:
             gen = self._channel_gen.get(channel_idx, 0) + 1
             self._channel_gen[channel_idx] = gen
+            self._paused.discard(channel_idx)
+            self._deferred.pop(channel_idx, None)
 
         def _worker() -> None:
+            direct = self._encoded_audio and encoded and not start_ms and not end_ms
+            if direct and len(raw_bytes) <= self._max_wav_bytes:
+                audio_id = self._load_encoded(channel_idx, gen, raw_bytes)
+                if audio_id is not None:
+                    self._play_loaded(channel_idx, audio_id, volume, effective_loops, 0, gen)
+                    return
+                with self._lock:
+                    if self._closed or self._channel_gen[channel_idx] != gen:
+                        return
             wav = decode_media_to_wav(
                 raw_bytes,
                 start_ms=start_ms,
@@ -466,6 +528,14 @@ class ProtocolSink:
                 fluidsynth_bin=self.fluidsynth_bin,
             )
             if wav is None:
+                if direct:
+                    with self._lock:
+                        if not self._closed and self._channel_gen[channel_idx] == gen:
+                            self._emit_control(self._MsgKind.ERROR, {
+                                "code": "audio_decode_failed",
+                                "message": "无法解码音频文件",
+                                "fatal": False,
+                            })
                 return
             self.play_wav(
                 channel_idx,
@@ -482,21 +552,30 @@ class ProtocolSink:
             _worker()
 
     def pause_channel(self, channel_idx: int) -> None:
-        if not self.enabled or self._closed:
-            return
-        self._emit_control(self._MsgKind.AUDIO_PAUSE, {"ch": int(channel_idx)})
+        with self._lock:
+            if not self.enabled or self._closed:
+                return
+            self._paused.add(channel_idx)
+            self._emit_control(self._MsgKind.AUDIO_PAUSE, {"ch": int(channel_idx)})
 
     def unpause_channel(self, channel_idx: int) -> None:
-        if not self.enabled or self._closed:
-            return
-        self._emit_control(self._MsgKind.AUDIO_RESUME, {"ch": int(channel_idx)})
+        with self._lock:
+            if not self.enabled or self._closed:
+                return
+            self._paused.discard(channel_idx)
+            body = self._deferred.pop(channel_idx, None)
+            if body is not None:
+                self._emit_control(self._MsgKind.AUDIO_PLAY, body)
+            else:
+                self._emit_control(self._MsgKind.AUDIO_RESUME, {"ch": int(channel_idx)})
 
     def stop_channel(self, channel_idx: int) -> None:
         with self._lock:
             self._channel_gen[channel_idx] = self._channel_gen.get(channel_idx, 0) + 1
-        if not self.enabled or self._closed:
-            return
-        self._emit_control(self._MsgKind.AUDIO_STOP, {"ch": int(channel_idx)})
+            self._paused.discard(channel_idx)
+            self._deferred.pop(channel_idx, None)
+            if self.enabled and not self._closed:
+                self._emit_control(self._MsgKind.AUDIO_STOP, {"ch": int(channel_idx)})
 
     def set_channel_volume(self, channel_idx: int, volume: float) -> None:
         if not self.enabled or self._closed:
@@ -521,5 +600,5 @@ class ProtocolSink:
         with self._has_lock:
             waiters = [ev for lst in self._pending_has.values() for ev in lst]
             self._pending_has.clear()
-        for ev in waiters:
-            ev.set()
+        for reply in waiters:
+            reply.set_result(False)

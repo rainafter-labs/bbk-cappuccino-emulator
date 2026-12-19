@@ -57,6 +57,7 @@ class SidecarSession:
 
         self._negotiated = False
         self._audio_wav_chunks = False
+        self._audio_encoded = False
         self._booted = False
         self._halted = False
         self._shutdown_requested = False
@@ -234,6 +235,7 @@ class SidecarSession:
                 return ProtocolSink(
                     transport=self.transport,
                     wav_chunks=self._audio_wav_chunks,
+                    encoded_audio=self._audio_encoded,
                     sample_rate=cfg.audio.sample_rate,
                     soundfont_path=cfg.audio.soundfont_path,
                     ffmpeg_bin=cfg.audio.ffmpeg_bin,
@@ -411,6 +413,7 @@ class SidecarSession:
         self._negotiated = True
         capabilities = body.get("capabilities")
         self._audio_wav_chunks = isinstance(capabilities, list) and "audio_wav_chunks" in capabilities
+        self._audio_encoded = isinstance(capabilities, list) and "audio_encoded" in capabilities
         self.transport.send_control(
             MsgKind.HELLO_ACK,
             {
@@ -419,6 +422,7 @@ class SidecarSession:
                 "capabilities": [
                     "audio_protocol",
                     *(["audio_wav_chunks"] if self._audio_wav_chunks else []),
+                    *(["audio_encoded"] if self._audio_encoded else []),
                     "camera_external",
                     "power_env",
                     "device_state",

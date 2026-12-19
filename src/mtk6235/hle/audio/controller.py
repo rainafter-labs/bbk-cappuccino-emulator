@@ -24,6 +24,9 @@ _CH_SFX0 = 5
 _CH_SFX1 = 6
 _CH_SND = 7
 
+# 仅选择原厂播放器请求的压缩文件。曲目发现和格式判断仍由固件处理。
+_ENCODED_SUFFIXES = (".mp3", ".mp2", ".aac", ".m4a", ".wma", ".amr", ".awb")
+
 _TDMA_TICK_MS = 60_000.0 / 13_000.0
 
 # L1SP_Tones entry size in ARM C (uint16 freq1, freq2, on_ms, off_ms; int8 next_tone; pad)
@@ -104,7 +107,9 @@ class AudioController:
         self._media_base_ms = max(0, int(progress_ms))
         self._media_start_tick = self._current_tick()
 
-    def _play_dedup_media(self, raw: bytes, *, start_ms: int = 0, end_ms: int = 0, loops: int = 0) -> None:
+    def _play_dedup_media(
+        self, raw: bytes, *, start_ms: int = 0, end_ms: int = 0, loops: int = 0, encoded: bool = False
+    ) -> None:
         if not self.backend.enabled or not raw:
             return
         sig = (hashlib.sha256(raw).digest(), start_ms, end_ms)
@@ -120,6 +125,7 @@ class AudioController:
             start_ms=start_ms,
             end_ms=end_ms,
             loops=loops,
+            encoded=encoded,
         )
 
     def play_keytone(self, freq1: int, freq2: int, duration_ms: int) -> None:
@@ -183,7 +189,10 @@ class AudioController:
         if not raw:
             return
         effective_loops = (-1 if loop else 0) if loop is not None else loops
-        self._play_dedup_media(raw, start_ms=start_ms, end_ms=end_ms, loops=effective_loops)
+        self._play_dedup_media(
+            raw, start_ms=start_ms, end_ms=end_ms, loops=effective_loops,
+            encoded=guest_path.lower().endswith(_ENCODED_SUFFIXES),
+        )
 
     def play_media_buffer(self, data: bytes, *, loops: int = 0, loop: bool | None = None) -> None:
         self.events.append(f"MEDIA_PlayBuffer({len(data)})")

@@ -29,6 +29,8 @@ SCREENSHOT_FMT_RGB24 = 0
 SCREENSHOT_FMT_PNG = 1
 AUDIO_FMT_WAV = 0
 AUDIO_FMT_WAV_CHUNK = 1
+AUDIO_FMT_ENCODED = 2
+AUDIO_FMT_ENCODED_CHUNK = 3
 MAX_WAV_BYTES = 128 * 1024 * 1024
 
 _VERSION_RE = re.compile(r"^([0-9]+)\.([0-9]+)$")
@@ -400,20 +402,20 @@ def decode_camera_frame(frame: Frame) -> CameraFramePayload:
     return CameraFramePayload(width=width, height=height, fmt=fmt, rgb24=rgb24)
 
 
-def iter_wav_chunks(wav: bytes) -> Iterator[bytes]:
-    if not MAX_INLINE_WAV_BYTES < len(wav) <= MAX_WAV_BYTES:
-        raise ProtocolError(f"Invalid chunked WAV length: {len(wav)}")
-    for offset in range(0, len(wav), WAV_CHUNK_SIZE):
-        yield _WAV_CHUNK_HDR.pack(len(wav), offset) + wav[offset:offset + WAV_CHUNK_SIZE]
+def iter_audio_chunks(data: bytes) -> Iterator[bytes]:
+    if not MAX_INLINE_WAV_BYTES < len(data) <= MAX_WAV_BYTES:
+        raise ProtocolError(f"Invalid chunked audio length: {len(data)}")
+    for offset in range(0, len(data), WAV_CHUNK_SIZE):
+        yield _WAV_CHUNK_HDR.pack(len(data), offset) + data[offset:offset + WAV_CHUNK_SIZE]
 
 
 def _validate_audio_bytes(fmt: int, data: bytes | bytearray | memoryview) -> None:
-    if fmt == AUDIO_FMT_WAV:
+    if fmt in (AUDIO_FMT_WAV, AUDIO_FMT_ENCODED):
         return
-    if fmt != AUDIO_FMT_WAV_CHUNK:
+    if fmt not in (AUDIO_FMT_WAV_CHUNK, AUDIO_FMT_ENCODED_CHUNK):
         raise ProtocolError(f"Unsupported audio_load format: {fmt}")
     if len(data) <= _WAV_CHUNK_HDR.size:
-        raise ProtocolError("Truncated WAV chunk")
+        raise ProtocolError("Truncated audio chunk")
     total, offset = _WAV_CHUNK_HDR.unpack_from(data)
     if (
         not MAX_INLINE_WAV_BYTES < total <= MAX_WAV_BYTES
@@ -421,7 +423,7 @@ def _validate_audio_bytes(fmt: int, data: bytes | bytearray | memoryview) -> Non
         or offset % WAV_CHUNK_SIZE
         or len(data) - _WAV_CHUNK_HDR.size != min(WAV_CHUNK_SIZE, total - offset)
     ):
-        raise ProtocolError("Invalid WAV chunk bounds")
+        raise ProtocolError("Invalid audio chunk bounds")
 
 
 def encode_audio_load(
