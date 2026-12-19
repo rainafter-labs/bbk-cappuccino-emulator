@@ -70,6 +70,7 @@ class _VirtualSocket:
     connected: bool = False
     connecting: bool = False
     connect_notified: bool = False
+    write_blocked: bool = False
     closed: bool = False
     eof: bool = False
     close_notified: bool = False
@@ -259,13 +260,20 @@ class HostNetworkBridge:
                 sock.settimeout(6.0)
                 sock.connect((target_host, target_port))
                 sock.settimeout(None)
+                emit_write = False
                 with vsock.lock:
                     if vsock.closed:
                         return
                     vsock.connected = True
                     vsock.connecting = False
+                    # Why: MTK MAUI SOC 仅在先前 soc_send 返回 SOC_WOULDBLOCK 时才通知 SOC_WRITE；
+                    # 无条件派发会导致 QQ2010 等未注册写回调的应用在 HandleMQQSend 跳入 0x00000000 复位崩溃。
+                    if vsock.write_blocked and (vsock.async_events & SOC_WRITE):
+                        vsock.write_blocked = False
+                        emit_write = True
                 self._notify_socket(vsock, SOC_CONNECT, result=1, error_cause=0)
-                self._notify_socket(vsock, SOC_WRITE, result=1, error_cause=0)
+                if emit_write:
+                    self._notify_socket(vsock, SOC_WRITE, result=1, error_cause=0)
                 self._start_tcp_reader(vsock)
             except OSError:
                 with vsock.lock:
@@ -356,13 +364,18 @@ class HostNetworkBridge:
             return SOC_INVALID_SOCKET
         if vsock.sock_type == SOC_SOCK_SMS:
             return len(data)
-        if vsock.connecting:
-            return SOC_WOULDBLOCK
-        if vsock.host_sock is None or not vsock.connected:
-            return SOC_NOTCONN
+        with vsock.lock:
+            if vsock.connecting:
+                vsock.write_blocked = True
+                return SOC_WOULDBLOCK
+            if vsock.host_sock is None or not vsock.connected:
+                return SOC_NOTCONN
+            host_sock = vsock.host_sock
         try:
-            vsock.host_sock.sendall(data)
+            host_sock.sendall(data)
             self.bytes_sent += len(data)
+            with vsock.lock:
+                vsock.write_blocked = False
             return len(data)
         except OSError:
             return SOC_PIPE
@@ -469,7 +482,8 @@ class HostNetworkBridge:
                 vsock.async_events = val
                 if (val & SOC_CONNECT) and vsock.connected and not vsock.connect_notified:
                     emit_conn = True
-                if (val & SOC_WRITE) and vsock.connected:
+                if (val & SOC_WRITE) and vsock.connected and vsock.write_blocked:
+                    vsock.write_blocked = False
                     emit_write = True
                 if (val & SOC_READ) and (len(vsock.recv_buf) > 0 or len(vsock.udp_queue) > 0):
                     vsock.last_read_notify_tick = self._tick_count

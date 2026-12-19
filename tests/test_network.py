@@ -597,6 +597,84 @@ def test_firmware_boot_with_network_bridge_and_live_socket_flow(
         assert m.diag.fatal_error is None
 
 
+def test_qq2010_launch_does_not_crash_on_connect(
+    tmp_path: Path, firmware_dir: Path, base_nand_image: Path, base_sd_image: Path
+) -> None:
+    nand_img = tmp_path / "qq2010_nand.img"
+    sd_img = tmp_path / "qq2010_sd.img"
+    shutil.copy2(base_nand_image, nand_img)
+    shutil.copy2(base_sd_image, sd_img)
+
+    with MT6235Machine(
+        firmware_dir,
+        disk_path=nand_img,
+        sd_path=sd_img,
+        enable_sd=True,
+        enable_camera=False,
+        enable_net=True,
+        enable_https_proxy=True,
+    ) as m:
+        skipper = BootAnimSkipper(m)
+
+        def wait_ticks(ticks: int) -> None:
+            target = m.tdma_ticks + ticks
+            while m.tdma_ticks < target and m.diag.fatal_error is None:
+                ok, _ = m.step_slice(250_000)
+                skipper.step()
+                assert ok, m.diag.fatal_error
+
+        def tap(key: str, post_ticks: int = 160) -> None:
+            assert m.keypad.press(key)
+            wait_ticks(25)
+            assert m.keypad.release(key)
+            wait_ticks(post_ticks)
+
+        while "EntryIdleScreen" not in m.milestones_hit and m.total_steps < 120_000_000:
+            ok, _ = m.step_slice(250_000)
+            skipper.step()
+            assert ok, m.diag.fatal_error
+        wait_ticks(200)
+
+        # 互联网菜单默认焦点为 QQ2010：等待后台 conf.3g.qq.com 轮询结束，确认无 SOC_WRITE 复位崩溃且不泄漏 QMEMMGR
+        tap("RSK", 160)
+        tap("OK", 250)
+        for _ in range(6):
+            wait_ticks(60)
+            time.sleep(0.002)
+        assert m.diag.fatal_error is None
+        assert m.network.connect_count >= 1
+
+        # 先验证进入 QQ（16842753.tmc）及其登录页不会因 QMEMMGR 耗尽导致 QImage_Create 返回 NULL 崩溃
+        tap("OK", 450)
+        assert m.diag.fatal_error is None
+        tap("OK", 450)
+        assert m.diag.fatal_error is None
+
+        # 退出 QQ（返回九宫格 -> RSK 退出 -> LSK 确定）回到 QQ2010 列表，再进入 QQ浏览器 打开内置站点链接
+        tap("LSK", 150)
+        tap("UP", 80)
+        tap("OK", 250)
+        tap("RSK", 160)
+        tap("LSK", 250)
+        tap("DOWN", 80)
+        tap("OK", 450)
+        tap("DOWN", 60)
+        tap("DOWN", 60)
+        tap("DOWN", 60)
+        tap("OK", 150)
+        tap("DOWN", 60)
+        prev_recv = m.network.bytes_received
+        tap("OK", 600)
+        deadline = time.monotonic() + 5.0
+        while m.network.bytes_received == prev_recv and time.monotonic() < deadline and m.diag.fatal_error is None:
+            wait_ticks(20)
+            time.sleep(0.005)
+        assert m.network.bytes_received > prev_recv
+        # 收到 502 响应后再继续推进若干帧，确保 16908289.tmc 的错误处理分支与 vtbl[12] 桩完整执行不崩溃
+        wait_ticks(400)
+        assert m.diag.fatal_error is None
+
+
 def test_html_xhtml_mp_and_image_transcoding() -> None:
     # 1. Complex HTML5 UTF-8 -> clean XHTML-MP (scripts/styles/svg stripped, https -> http, well-formed)
     raw_html = (
@@ -672,6 +750,15 @@ def test_proxy_dead_relay_fast_fail_and_xhtml_502() -> None:
             s.sendall(b"CONNECT mttbro.3g.qq.com:8080 HTTP/1.1\r\nHost: mttbro.3g.qq.com:8080\r\n\r\n")
             resp2 = _recv_all(s)
         assert b"502 Bad Gateway" in resp2 and b"application/vnd.wap.xhtml+xml" in resp2
+
+        # QQ2010 后台配置轮询 conf.3g.qq.com 必须快速返回 200 空响应，避免固件 COMMSOCKET 502 重试泄漏 QMEMMGR 堆
+        with socket.create_connection((proxy.host, proxy.port), timeout=3.0) as s:
+            s.sendall(
+                b"POST /newConf/n HTTP/1.1\r\nHost: 10.0.0.172:80\r\n"
+                b"X-Online-Host: conf.3g.qq.com:80\r\nContent-Length: 0\r\n\r\n"
+            )
+            resp3 = _recv_all(s)
+        assert resp3.startswith(b"HTTP/1.1 200 OK\r\n") and b"Content-Length: 0" in resp3
     finally:
         proxy.shutdown()
 
@@ -706,14 +793,56 @@ def test_bridge_max_sockets_32_soc_write_and_read_renotify() -> None:
         while time.monotonic() < deadline:
             bridge.on_frame_tick()
             events = [e[4][1] for e in ilm.events if e[3] == MSG_ID_APP_SOC_NOTIFY_IND]
-            if SOC_CONNECT in events and SOC_WRITE in events and SOC_READ in events:
+            if SOC_CONNECT in events and SOC_READ in events:
                 break
             time.sleep(0.01)
 
         events = [e[4][1] for e in ilm.events if e[3] == MSG_ID_APP_SOC_NOTIFY_IND]
         assert SOC_CONNECT in events
-        assert SOC_WRITE in events
+        # 未经历 soc_send -> SOC_WOULDBLOCK 时严禁主动派发 SOC_WRITE（避免 QQ2010 等应用空回调崩溃）
+        assert SOC_WRITE not in events
         assert SOC_READ in events
+
+        # 仅当 send() 在连接中返回 SOC_WOULDBLOCK 后，连接就绪时才应派发 SOC_WRITE
+        gate = threading.Event()
+        srv2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv2.bind(("127.0.0.1", 0))
+        srv2.listen(4)
+        port2 = srv2.getsockname()[1]
+        try:
+            sid2 = bridge.create(0, SOC_SOCK_STREAM, 0, 120, 1)
+            assert sid2 >= 0
+            sids.append(sid2)
+            assert bridge.setsockopt(sid2, SOC_ASYNC, bytes([SOC_WRITE | SOC_CONNECT])) == SOC_SUCCESS
+            vsock2 = bridge._get_sock(sid2)
+            assert vsock2 is not None
+            # 模拟连接尚未完成时上层调用 send() 遇到 SOC_WOULDBLOCK
+            vsock2.connecting = True
+            assert bridge.send(sid2, b"deferred") == SOC_WOULDBLOCK
+            vsock2.connecting = False
+            ilm.events.clear()
+            assert bridge.connect(sid2, socket.inet_aton("127.0.0.1"), port2) == SOC_WOULDBLOCK
+            conn2, _ = srv2.accept()
+            conn2.close()
+            deadline2 = time.monotonic() + 3.0
+            while time.monotonic() < deadline2:
+                bridge.on_frame_tick()
+                ev2 = [e[4][1] for e in ilm.events if e[3] == MSG_ID_APP_SOC_NOTIFY_IND and e[4][0] == sid2]
+                if SOC_CONNECT in ev2 and SOC_WRITE in ev2:
+                    break
+                time.sleep(0.01)
+            ev2 = [e[4][1] for e in ilm.events if e[3] == MSG_ID_APP_SOC_NOTIFY_IND and e[4][0] == sid2]
+            assert SOC_CONNECT in ev2
+            assert SOC_WRITE in ev2
+            # 再次设置 SOC_ASYNC 且未重新阻塞时不应重复触发 SOC_WRITE
+            ilm.events.clear()
+            assert bridge.setsockopt(sid2, SOC_ASYNC, bytes([SOC_WRITE | SOC_CONNECT])) == SOC_SUCCESS
+            bridge.on_frame_tick()
+            ev2_after = [e[4][1] for e in ilm.events if e[3] == MSG_ID_APP_SOC_NOTIFY_IND and e[4][0] == sid2]
+            assert SOC_WRITE not in ev2_after
+        finally:
+            gate.set()
+            srv2.close()
 
         # Leave bytes unread across 30 frame ticks -> expect at least one SOC_READ re-notification
         ilm.events.clear()

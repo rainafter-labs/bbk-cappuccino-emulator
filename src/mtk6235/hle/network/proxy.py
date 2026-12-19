@@ -352,6 +352,13 @@ class HttpForwardingProxy:
                 return
 
             u_host = (urllib.parse.urlsplit(url).hostname or "").lower()
+            if u_host == "conf.3g.qq.com":
+                # Why: QQ2010 后台配置轮询 `POST /newConf/n` 指向已下线的 conf.3g.qq.com；
+                # 若返回 502，固件 COMMSOCKET 会连续重试 5 次且不释放每个 10 KiB 缓冲，耗尽
+                # QMEMMGR 仅余的 ~54 KiB 空闲堆导致 QImage_Create 返回 NULL 并在 0x00fea8c0 崩溃。
+                # 返回 200 空响应可立即触发 QQ2010 正常关闭 socket 并释放全部内存。
+                client.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return
             if u_host in self.dead_relay_hosts:
                 client.sendall(_build_xhtml_error_response(502, "Bad Gateway", f"Relay disabled: {u_host}"))
                 return

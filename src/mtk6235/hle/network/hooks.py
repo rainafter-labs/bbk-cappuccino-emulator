@@ -3,17 +3,78 @@ from __future__ import annotations
 import struct
 from typing import TYPE_CHECKING
 
+from unicorn import UcError
 from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_SP
 
 from ...config.schema import NetworkConfig
 from ...symbols import SymbolTable
 from ..hooks import HookManager
-from ..ilm import GuestIlmInjector
+from ..ilm import HLE_THUMB_NOOP_ADDR, GuestIlmInjector
 from .bridge import HostNetworkBridge
 from .constants import SOC_INVAL, SOC_INVALID_SOCKET, SOC_NOTCONN, SOC_SOCK_DGRAM, SOC_SUCCESS
 
 if TYPE_CHECKING:
     from unicorn import Uc
+
+
+def _install_qnetmgr_vtable_compat_guard(hooks: HookManager, syms: SymbolTable, uc: Uc) -> None:
+    """扩展 QNetMgr_Create 虚表分配至 64 字节并填充槽位 12..15 为安全空返回桩。
+
+    Why: 固件内建 `QNetMgr_Create` 仅分配 48 字节（12 槽）`IQNetMgr` 虚表，但 QQ2010
+    动态加载的 QQ 浏览器插件 `16908289.tmc` 在网络出错/断开重连分支会调用 `vtbl[12]`（偏移 +48），
+    在旧固件上会越界读取堆尾块尺寸 `0x00000030` 并 `blx 0x30` 触发 `UC_ERR_INSN_INVALID`。
+    """
+    qnet_sym = syms.get_symbol("QNetMgr_Create")
+    if qnet_sym is None or qnet_sym.kind != "T":
+        return
+    base = qnet_sym.addr & ~1
+    alloc_insn_addr = base + 0x22
+    zero_insn_addr = base + 0x3E
+    ret_insn_addr = base + 0x5E
+    try:
+        alloc_insn = bytes(uc.mem_read(alloc_insn_addr, 2))
+        zero_insn = bytes(uc.mem_read(zero_insn_addr, 2))
+        ret_insn = bytes(uc.mem_read(ret_insn_addr, 2))
+    except UcError:
+        return
+    # 严格校验小端指令字节：movs r0,#48 (0x2030) / movs r1,#48 (0x2130) / pop {r4,r5,r7,pc} (0xbdb0)
+    if (
+        alloc_insn != struct.pack("<H", 0x2030)
+        or zero_insn != struct.pack("<H", 0x2130)
+        or ret_insn != struct.pack("<H", 0xBDB0)
+    ):
+        return
+    if hooks.is_handled(ret_insn_addr):
+        return
+
+    try:
+        # movs r0, #0; bx lr
+        uc.mem_write(HLE_THUMB_NOOP_ADDR, struct.pack("<HH", 0x2000, 0x4770))
+        hooks.invalidate_cache(HLE_THUMB_NOOP_ADDR, 4)
+        uc.mem_write(alloc_insn_addr, struct.pack("<H", 0x2040))  # movs r0, #64
+        uc.mem_write(zero_insn_addr, struct.pack("<H", 0x2140))  # movs r1, #64
+        hooks.invalidate_cache(alloc_insn_addr, (zero_insn_addr - alloc_insn_addr) + 2)
+    except UcError:
+        return
+
+    noop_thumb_ptr = struct.pack("<I", HLE_THUMB_NOOP_ADDR | 1)
+
+    def _on_qnetmgr_create_ret(uc_inst: Uc, _a: int) -> None:
+        mgr = uc_inst.reg_read(UC_ARM_REG_R0)
+        if not ((0x00001000 <= mgr < 0x02000000) or (0xF0000000 <= mgr < 0xF2000000)):
+            return
+        vtbl = struct.unpack("<I", bytes(uc_inst.mem_read(mgr, 4)))[0]
+        if not ((0x00001000 <= vtbl < 0x02000000) or (0xF0000000 <= vtbl < 0xF2000000)):
+            return
+        uc_inst.mem_write(vtbl + 48, noop_thumb_ptr * 4)
+
+    hooks.register(
+        "QNetMgr_Create_vtable_compat",
+        ret_insn_addr,
+        _on_qnetmgr_create_ret,
+        passthrough=True,
+        thumb=True,
+    )
 
 
 def install_network_hooks(
@@ -232,6 +293,7 @@ def install_network_hooks(
     _reg("soc_getsockaddr", _on_soc_getsockaddr)
     _reg("soc_ready_for_read", _on_soc_ready_for_read)
     _reg("soc_bind", _on_soc_bind)
+    _install_qnetmgr_vtable_compat_guard(hooks, syms, uc)
 
     if enable_net and enable_https_proxy:
         _reg("QQBIsLocalWWW", lambda _uc, _a: 0)
