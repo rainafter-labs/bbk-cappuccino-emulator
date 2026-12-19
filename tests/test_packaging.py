@@ -47,7 +47,7 @@ def test_sidecar_manifest_and_unicorn_archs() -> None:
         built_at="2026-12-07T00:00:00Z",
     )
     assert manifest == {
-        "version": "0.2.7",
+        "version": "0.2.8",
         "protocol": "1.0",
         "target_triple": "x86_64-unknown-linux-gnu",
         "unicorn_archs": ["arm", "arm64"],
