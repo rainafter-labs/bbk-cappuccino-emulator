@@ -86,8 +86,13 @@ class AudioController:
         self._buffer_ts = 0.0
         self._media_active: bool = False
         self._media_paused: bool = False
+        self._media_path: str | None = None
+        self._media_loops: int = 0
         self._media_base_ms: int = 0
         self._media_start_tick: int = 0
+        # 固件挂起后台音乐（media_aud_store）时记录的曲目与进度，供通道被覆盖或 stop_all 后恢复。
+        self._stored_media: tuple[str, int] | None = None
+        self._last_stopped_media: tuple[str, int] | None = None
         self._pending_mma_open: list[tuple[bytes, int]] = []
         self._mma_handles: dict[int, tuple[bytes, int]] = {}
         self._mma_channels: dict[int, int] = {}
@@ -182,20 +187,70 @@ class AudioController:
         end_ms = max(0, int(end_offset))
         if end_ms > 0 and end_ms <= start_ms:
             end_ms = 0
+        effective_loops = (-1 if loop else 0) if loop is not None else loops
         self._media_active = True
         self._media_paused = False
+        self._media_path = guest_path
+        self._media_loops = effective_loops
         self._media_base_ms = start_ms
         self._media_start_tick = self._current_tick()
+        self._last_stopped_media = None
+        if self._stored_media is not None and self._stored_media[0] == guest_path:
+            self._stored_media = None
         if not self.backend.enabled or self._read_guest_file is None:
             return
         raw = self._read_guest_file(guest_path)
         if not raw:
             return
-        effective_loops = (-1 if loop else 0) if loop is not None else loops
         self._play_dedup_media(
             raw, start_ms=start_ms, end_ms=end_ms, loops=effective_loops,
             encoded=guest_path.lower().endswith(_ENCODED_SUFFIXES),
         )
+
+    def store_media(self) -> None:
+        self.events.append("MEDIA_Store")
+        if self._media_active:
+            pos_ms = self.get_media_progress_ms()
+            if self._media_path is not None:
+                self._stored_media = (self._media_path, pos_ms)
+            self._last_stopped_media = None
+            if not self._media_paused:
+                self._media_base_ms = pos_ms
+                self._media_paused = True
+                self.backend.pause_channel(_CH_MEDIA)
+            return
+        # mdi_audio_suspend_background_play 会先进入 mdi_audio_stop_all，再在回调里调用 media_aud_store。
+        if self._last_stopped_media is not None:
+            self._stored_media = self._last_stopped_media
+            self._last_stopped_media = None
+
+    def restore_media_file(
+        self,
+        guest_path: str,
+        *,
+        loops: int = 0,
+        loop: bool | None = None,
+    ) -> None:
+        self.events.append(f"MEDIA_RestoreFile({guest_path})")
+        effective_loops = (-1 if loop else 0) if loop is not None else loops
+        if (
+            self._media_active
+            and self._media_paused
+            and self._media_path == guest_path
+            and self._media_loops == effective_loops
+        ):
+            self._media_start_tick = self._current_tick()
+            self._media_paused = False
+            self._stored_media = None
+            self._last_stopped_media = None
+            self.backend.unpause_channel(_CH_MEDIA)
+            return
+        start_ms = 0
+        if self._stored_media is not None and self._stored_media[0] == guest_path:
+            start_ms = self._stored_media[1]
+        self._stored_media = None
+        self._last_stopped_media = None
+        self.play_media_file(guest_path, start_offset=start_ms, end_offset=0, loops=effective_loops)
 
     def play_media_buffer(
         self, data: bytes, *, sound_id: int | None = None, loops: int = 0, loop: bool | None = None
@@ -242,9 +297,17 @@ class AudioController:
 
     def stop_media(self, *, stop_all: bool = False) -> None:
         self.events.append("MEDIA_StopAll" if stop_all else "MEDIA_Stop")
+        if stop_all and self._media_active and self._media_path is not None:
+            self._last_stopped_media = (self._media_path, self.get_media_progress_ms())
+        else:
+            self._last_stopped_media = None
+        if stop_all or (self._stored_media is not None and self._media_path == self._stored_media[0]):
+            self._stored_media = None
         self._last_media_sig = None
         self._media_active = False
         self._media_paused = False
+        self._media_path = None
+        self._media_loops = 0
         self._media_base_ms = 0
         self._media_start_tick = 0
         self.backend.stop_channel(_CH_MEDIA)
@@ -480,7 +543,11 @@ def install_audio_hooks(
     _reg_pass("mdi_video_ply_close_file", lambda _uc, _a: ctrl.stop_video_audio())
     _reg_pass("mdi_video_ply_close_clip_file", lambda _uc, _a: ctrl.stop_video_audio())
 
+    pending_restore: tuple[str, int] | None = None
+
     def _on_audio_play_portion(uc: Uc, _a: int) -> None:
+        nonlocal pending_restore
+        pending_restore = None
         ptr, start_off, end_off, play_style = hooks.read_args4(uc)
         path = _read_guest_wstr(uc, ptr)
         if path:
@@ -491,7 +558,40 @@ def install_audio_hooks(
                 loops=_play_style_loops(play_style),
             )
 
+    def _on_store_media(_uc: Uc, _a: int) -> None:
+        nonlocal pending_restore
+        pending_restore = None
+        ctrl.store_media()
+
+    def _on_restore_file_intent(uc: Uc, _a: int) -> None:
+        nonlocal pending_restore
+        ptr, play_style, *_ = hooks.read_args4(uc)
+        path = _read_guest_wstr(uc, ptr)
+        pending_restore = (path, _play_style_loops(play_style)) if path else None
+
+    def _on_media_aud_restore(uc: Uc, _a: int) -> None:
+        nonlocal pending_restore
+        if pending_restore is not None:
+            path, loops = pending_restore
+            pending_restore = None
+        else:
+            _src_mod, req_ptr, *_ = hooks.read_args4(uc)
+            if req_ptr == 0:
+                return
+            try:
+                file_ptr = struct.unpack("<I", bytes(uc.mem_read(req_ptr + 4, 4)))[0]
+                play_style = uc.mem_read(req_ptr + 8, 1)[0]
+            except Exception:
+                return
+            path = _read_guest_wstr(uc, file_ptr)
+            loops = _play_style_loops(play_style)
+        if path:
+            ctrl.restore_media_file(path, loops=loops)
+
     _reg_pass("mdi_audio_play_file_portion_with_vol_path", _on_audio_play_portion)
+    _reg_pass("mdi_audio_restore_file_with_vol_path", _on_restore_file_intent)
+    _reg_pass("media_aud_store", _on_store_media)
+    _reg_pass("media_aud_restore", _on_media_aud_restore)
 
     # 只有进入 MED 旋律播放路径的 ID 才对应后续字节流。MMI 发出的按键音请求可能被过滤。
     melody_id: int | None = None
@@ -526,8 +626,9 @@ def install_audio_hooks(
             melody_id = None
 
     def _on_stop_all(_uc: Uc, _a: int) -> None:
-        nonlocal melody_id
+        nonlocal melody_id, pending_restore
         melody_id = None
+        pending_restore = None
         ctrl.stop_media(stop_all=True)
 
     _reg_pass("mdi_audio_stop_file", lambda _uc, _a: ctrl.stop_media(stop_all=False))

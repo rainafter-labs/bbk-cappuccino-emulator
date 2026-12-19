@@ -33,6 +33,7 @@ def media_hooks():
     names = [
         "mdi_audio_play_file_portion_with_vol_path", "mdi_audio_stop_file", "mdi_audio_stop_id",
         "mdi_audio_stop_string", "mdi_audio_stop_all", "mdi_audio_pause", "mdi_audio_resume",
+        "mdi_audio_restore_file_with_vol_path", "media_aud_store", "media_aud_restore",
         "aud_melody_play_by_id", "aud_melody_play_by_string", "aud_media_play_byte_stream",
         "mdi_audio_snd_stop", "KT_Play", "KT_Stop", "media_aud_get_progress_time",
     ]
@@ -46,10 +47,14 @@ def media_hooks():
         emit_control=lambda kind, body: events.append((kind, body)) or len(events),
         emit_audio_load=lambda *_: 1, query_has=False, async_decode=False,
     )
-    song = _make_wav()
-    ctrl = install_audio_hooks(hooks, syms, lambda _: song, sink=sink, get_ticks=lambda: ticks[0])
+    song = _make_wav(440, 880, 100)
+    ring = _make_wav(660, 990, 100)
+    files = {"E:/song.wav": song, "E:/ring.wav": ring}
+    ctrl = install_audio_hooks(hooks, syms, files.get, sink=sink, get_ticks=lambda: ticks[0])
     uc.mem_write(0x2000, "E:/song.wav\0".encode("utf-16le"))
-    uc.mem_write(0x3000, song)
+    uc.mem_write(0x2200, "E:/ring.wav\0".encode("utf-16le"))
+    uc.mem_write(0x2400, (0).to_bytes(4, "little") + (0x2000).to_bytes(4, "little") + bytes([4, 6, 0, 0]))
+    uc.mem_write(0x3000, ring)
 
     def call(name, *args):
         for reg, arg in zip((UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3), args):
@@ -137,6 +142,83 @@ def test_standalone_preview_can_pause_and_stop_after_music(media_hooks):
     assert events == [(kind, {"ch": 7}) for kind in (
         MsgKind.AUDIO_PAUSE, MsgKind.AUDIO_RESUME, MsgKind.AUDIO_STOP
     )]
+    assert progress() == 0
+
+
+def test_ringtone_preview_stores_pauses_and_restores_background_music(media_hooks):
+    _, call, progress, ticks, events, size = media_hooks
+    # 预览第一首铃声：固件先调用 media_aud_store 挂起后台音乐，再在通道 7 播铃声
+    call("media_aud_store", 0x27)
+    call("aud_melody_play_by_id", 0x97)
+    call("aud_media_play_byte_stream", 0x3000, size, 1)
+    assert events[0] == (MsgKind.AUDIO_PAUSE, {"ch": 3})
+    assert events[1][0] == MsgKind.AUDIO_PLAY and events[1][1]["ch"] == 7
+    ticks[0] += 1300
+    assert progress() == 6000
+
+    # 切换第二首铃声：仅停止旧铃声并播新铃声，后台音乐保持暂停、不短暂响起
+    events.clear()
+    call("mdi_audio_stop_id", 0x97)
+    ticks[0] += 300
+    call("aud_melody_play_by_id", 0x98)
+    call("aud_media_play_byte_stream", 0x3000, size, 1)
+    assert [kind for kind, _ in events] == [MsgKind.AUDIO_STOP, MsgKind.AUDIO_PLAY]
+    assert all(body["ch"] == 7 for _, body in events)
+    assert progress() == 6000
+
+    # 退出铃声预览：停止铃声，期间若 restore 校验失败未进入 media_aud_restore 则不恢复
+    events.clear()
+    call("mdi_audio_stop_id", 0x98)
+    assert events == [(MsgKind.AUDIO_STOP, {"ch": 7})]
+    events.clear()
+    call("mdi_audio_restore_file_with_vol_path", 0x2000, 4)
+    assert not events
+    ticks[0] += 650
+    assert progress() == 6000
+
+    # 后台恢复定时器触发后经 media_aud_restore 续播，进度从 6000ms 继续推进
+    call("mdi_audio_restore_file_with_vol_path", 0x2000, 4)
+    call("media_aud_restore", 0x27, 0x2400)
+    assert events == [(MsgKind.AUDIO_RESUME, {"ch": 3})]
+    ticks[0] += 1300
+    assert progress() == 12000
+
+
+def test_restore_after_custom_file_preview_or_stop_all_resumes_stored_offset(media_hooks):
+    _, call, progress, ticks, events, _ = media_hooks
+    # 场景 1：自定义文件铃声覆盖通道 3 并停止后，后台音乐按挂起时的进度重播恢复
+    call("media_aud_store", 0x27)
+    events.clear()
+    call("mdi_audio_play_file_portion_with_vol_path", 0x2200, 0, 0, 1)
+    assert events[-1][0] == MsgKind.AUDIO_PLAY and events[-1][1]["ch"] == 3
+    ticks[0] += 650
+    call("mdi_audio_stop_file")
+    assert events[-1] == (MsgKind.AUDIO_STOP, {"ch": 3})
+    events.clear()
+    call("mdi_audio_restore_file_with_vol_path", 0x2000, 4)
+    call("media_aud_restore", 0x27, 0x2400)
+    assert events[-1][0] == MsgKind.AUDIO_PLAY and events[-1][1]["ch"] == 3
+    assert progress() == 6000
+    ticks[0] += 1300
+    assert progress() == 12000
+
+    # 场景 2：mdi_audio_suspend_background_play -> mdi_audio_stop_all -> media_aud_store -> media_aud_restore
+    events.clear()
+    call("mdi_audio_stop_all")
+    call("media_aud_store", 0x27)
+    assert (MsgKind.AUDIO_STOP, {"ch": 3}) in events
+    events.clear()
+    call("media_aud_restore", 0x27, 0x2400)
+    assert events[-1][0] == MsgKind.AUDIO_PLAY and events[-1][1]["ch"] == 3
+    assert progress() == 12000
+    ticks[0] += 1300
+    assert progress() == 18000
+
+    # 场景 3：处于挂起态时用户显式停止曲目，应清除已保存进度
+    call("media_aud_store", 0x27)
+    call("mdi_audio_stop_file")
+    assert progress() == 0
+    call("media_aud_restore", 0x27, 0x2400)
     assert progress() == 0
 
 
