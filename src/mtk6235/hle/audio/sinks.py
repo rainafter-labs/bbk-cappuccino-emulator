@@ -273,6 +273,7 @@ class ProtocolSink:
         transport: Any | None = None,
         emit_control: Callable[[Any, dict[str, Any]], int] | None = None,
         emit_audio_load: Callable[[str, bytes], int] | None = None,
+        wav_chunks: bool = False,
         enabled: bool = True,
         sample_rate: int = SAMPLE_RATE,
         soundfont_path: str | Path | None = None,
@@ -283,10 +284,18 @@ class ProtocolSink:
         max_cached_ids: int = 128,
         async_decode: bool = True,
     ) -> None:
-        from ...server.protocol import AUDIO_FMT_WAV, MsgKind
+        from ...server.protocol import (
+            AUDIO_FMT_WAV,
+            AUDIO_FMT_WAV_CHUNK,
+            MAX_INLINE_WAV_BYTES,
+            MAX_WAV_BYTES,
+            MsgKind,
+            iter_wav_chunks,
+        )
 
         self._MsgKind = MsgKind
-        self._audio_fmt_wav = AUDIO_FMT_WAV
+        self._max_wav_bytes = MAX_WAV_BYTES if wav_chunks else MAX_INLINE_WAV_BYTES
+        self._inline_limit = MAX_INLINE_WAV_BYTES
         if emit_control is None:
             if transport is None:
                 raise ValueError("ProtocolSink requires either transport or emit_control")
@@ -294,7 +303,13 @@ class ProtocolSink:
         if emit_audio_load is None:
             if transport is None:
                 raise ValueError("ProtocolSink requires either transport or emit_audio_load")
-            emit_audio_load = lambda aid, wav: transport.send_audio_load(aid, wav, fmt=AUDIO_FMT_WAV)
+
+            def emit_audio_load(aid: str, wav: bytes) -> int:
+                if len(wav) <= MAX_INLINE_WAV_BYTES:
+                    return transport.send_audio_load(aid, wav, fmt=AUDIO_FMT_WAV)
+                for chunk in iter_wav_chunks(wav):
+                    seq = transport.send_audio_load(aid, chunk, fmt=AUDIO_FMT_WAV_CHUNK)
+                return seq
 
         self._emit_control = emit_control
         self._emit_audio_load = emit_audio_load
@@ -373,7 +388,19 @@ class ProtocolSink:
     ) -> None:
         if not self.enabled or not wav_bytes or self._closed:
             return
+        if len(wav_bytes) > self._max_wav_bytes:
+            self._emit_control(self._MsgKind.ERROR, {
+                "code": "audio_too_large",
+                "message": f"WAV exceeds negotiated limit ({len(wav_bytes)} > {self._max_wav_bytes})",
+                "fatal": False,
+            })
+            return
         audio_id = hashlib.sha256(wav_bytes).hexdigest()
+        # 桌面按解码后字节数淘汰缓存，长曲目重播前必须重新询问。
+        refresh_cache = self.query_has and len(wav_bytes) > self._inline_limit
+        if refresh_cache:
+            with self._lock:
+                self._known_ids.pop(audio_id, None)
         if not self._remote_has_audio(audio_id):
             with self._lock:
                 if self._closed:
@@ -382,6 +409,8 @@ class ProtocolSink:
                     return
                 if audio_id not in self._known_ids:
                     self._emit_audio_load(audio_id, wav_bytes)
+                    if refresh_cache:
+                        self._known_ids.clear()
                     self._remember_id(audio_id)
         with self._lock:
             if self._closed:

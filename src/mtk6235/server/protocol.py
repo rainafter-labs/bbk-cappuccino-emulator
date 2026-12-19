@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import struct
+from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any, BinaryIO
@@ -27,6 +28,8 @@ PIXEL_FMT_RGB565 = 1
 SCREENSHOT_FMT_RGB24 = 0
 SCREENSHOT_FMT_PNG = 1
 AUDIO_FMT_WAV = 0
+AUDIO_FMT_WAV_CHUNK = 1
+MAX_WAV_BYTES = 128 * 1024 * 1024
 
 _VERSION_RE = re.compile(r"^([0-9]+)\.([0-9]+)$")
 _FRAME_WIRE_HDR = struct.Struct(">IBI")  # len, kind, seq
@@ -35,6 +38,9 @@ _LCD_HDR = struct.Struct(">HHHHB")  # w, h, roi_x, roi_y, fmt
 _CAM_HDR = struct.Struct(">HHB")  # w, h, fmt
 _SCREENSHOT_HDR = struct.Struct(">HHB")  # w, h, fmt
 _AUDIO_LOAD_HDR = struct.Struct(">32sB")  # digest32, fmt
+_WAV_CHUNK_HDR = struct.Struct(">II")  # 完整长度、字节偏移
+MAX_INLINE_WAV_BYTES = MAX_AUDIO_PAYLOAD_BYTES - _AUDIO_LOAD_HDR.size
+WAV_CHUNK_SIZE = MAX_INLINE_WAV_BYTES - _WAV_CHUNK_HDR.size
 
 
 class ProtocolError(ValueError):
@@ -394,6 +400,30 @@ def decode_camera_frame(frame: Frame) -> CameraFramePayload:
     return CameraFramePayload(width=width, height=height, fmt=fmt, rgb24=rgb24)
 
 
+def iter_wav_chunks(wav: bytes) -> Iterator[bytes]:
+    if not MAX_INLINE_WAV_BYTES < len(wav) <= MAX_WAV_BYTES:
+        raise ProtocolError(f"Invalid chunked WAV length: {len(wav)}")
+    for offset in range(0, len(wav), WAV_CHUNK_SIZE):
+        yield _WAV_CHUNK_HDR.pack(len(wav), offset) + wav[offset:offset + WAV_CHUNK_SIZE]
+
+
+def _validate_audio_bytes(fmt: int, data: bytes | bytearray | memoryview) -> None:
+    if fmt == AUDIO_FMT_WAV:
+        return
+    if fmt != AUDIO_FMT_WAV_CHUNK:
+        raise ProtocolError(f"Unsupported audio_load format: {fmt}")
+    if len(data) <= _WAV_CHUNK_HDR.size:
+        raise ProtocolError("Truncated WAV chunk")
+    total, offset = _WAV_CHUNK_HDR.unpack_from(data)
+    if (
+        not MAX_INLINE_WAV_BYTES < total <= MAX_WAV_BYTES
+        or offset >= total
+        or offset % WAV_CHUNK_SIZE
+        or len(data) - _WAV_CHUNK_HDR.size != min(WAV_CHUNK_SIZE, total - offset)
+    ):
+        raise ProtocolError("Invalid WAV chunk bounds")
+
+
 def encode_audio_load(
     seq: int,
     audio_id: str,
@@ -402,8 +432,7 @@ def encode_audio_load(
     fmt: int = AUDIO_FMT_WAV,
 ) -> bytes:
     """Encode an `audio_load` binary message with 32-byte SHA-256 id header."""
-    if fmt != AUDIO_FMT_WAV:
-        raise ProtocolError(f"Unsupported audio_load format: {fmt}")
+    _validate_audio_bytes(fmt, audio_bytes)
     try:
         digest = bytes.fromhex(audio_id)
     except ValueError as exc:
@@ -426,12 +455,12 @@ def decode_audio_load(frame: Frame) -> AudioLoadPayload:
     if len(frame.payload) <= _AUDIO_LOAD_HDR.size:
         raise ProtocolError("Truncated or empty audio_load payload")
     digest, fmt = _AUDIO_LOAD_HDR.unpack_from(frame.payload, 0)
-    if fmt != AUDIO_FMT_WAV:
-        raise ProtocolError(f"Unsupported audio_load format: {fmt}")
+    data = frame.payload[_AUDIO_LOAD_HDR.size :]
+    _validate_audio_bytes(fmt, data)
     return AudioLoadPayload(
         audio_id=digest.hex(),
         fmt=fmt,
-        audio_bytes=frame.payload[_AUDIO_LOAD_HDR.size :],
+        audio_bytes=data,
     )
 
 
